@@ -1,3 +1,5 @@
+-- PART 1: Lobby/Prestige Check, Detective Kit Check, Auto-Gather Default ON, Config & GUI
+
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -172,7 +174,7 @@ local titleLabel = Instance.new("TextLabel")
 titleLabel.Size = UDim2.new(1, -30, 0, 26)
 titleLabel.Position = UDim2.new(0, 8, 0, 0)
 titleLabel.BackgroundTransparency = 1
-titleLabel.Text = "Evidence Auto"
+titleLabel.Text = "Evidence Auto [Part 1]"
 titleLabel.TextColor3 = Color3.new(1, 1, 1)
 titleLabel.Font = Enum.Font.GothamBold
 titleLabel.TextSize = 13
@@ -200,7 +202,7 @@ local deliverPos = nil
 local manualDeliverOverride = false
 local playerDetectRadius = 35
 local farEvidenceTpThreshold = 250
-local underEvidenceOffset = -5.5
+local underEvidenceOffset = -3.8
 local moveSpeed = 75
 local postDepositWait = 4
 local frontManHitboxSize = Vector3.new(100, 100, 100)
@@ -251,7 +253,7 @@ local function createLabel(text, yPos, color)
 end
 
 local statusLabel = createLabel("UUIDs: 0 | Del: Bowrider", 212, Color3.fromRGB(190, 190, 200))
-local actionLabel = createLabel("State: Idle", 232, Color3.fromRGB(120, 200, 255))
+local actionLabel = createLabel("State: Part 1 Ready", 232, Color3.fromRGB(120, 200, 255))
 
 local function setStateText(text)
 	actionLabel.Text = "State: " .. tostring(text)
@@ -330,6 +332,8 @@ player.Idled:Connect(function()
 		end)
 	end
 end)
+-- PART 2: Evidence Collection, Prompt Helper, Respawn Check & Front Man TP Spam
+
 local function getAliveHrp()
 	local character = player.Character
 	if not character or not character.Parent then
@@ -913,26 +917,59 @@ local function refreshStatusAndEsp()
 	end
 end
 
-local function findCollectPrompt(container)
-	if container then
-		for _, desc in ipairs(container:GetDescendants()) do
+local function findCollectPrompt(container, nearPos)
+	local bestPrompt = nil
+	local bestDist = math.huge
+
+	local function scanForPrompt(root, maxRadius)
+		if not root then
+			return
+		end
+		for _, desc in ipairs(root:GetDescendants()) do
 			if desc:IsA("ProximityPrompt") and desc.Enabled then
-				return desc
+				local pPos = getInstancePosition(desc.Parent) or getInstancePosition(desc)
+				if nearPos and pPos then
+					local d = (pPos - nearPos).Magnitude
+					if (not maxRadius or d <= maxRadius) and d < bestDist then
+						bestDist = d
+						bestPrompt = desc
+					end
+				elseif not bestPrompt then
+					bestPrompt = desc
+				end
 			end
 		end
+	end
+
+	scanForPrompt(container, nil)
+	if bestPrompt then
+		return bestPrompt
 	end
 
 	local detectiveFolder = getDetectiveFolder()
-	local catchPart = detectiveFolder and detectiveFolder:FindFirstChild("CatchPart")
-	if catchPart then
-		for _, desc in ipairs(catchPart:GetDescendants()) do
-			if desc:IsA("ProximityPrompt") and desc.Enabled then
-				return desc
-			end
-		end
+	scanForPrompt(detectiveFolder and detectiveFolder:FindFirstChild("CatchPart"), nil)
+	if bestPrompt then
+		return bestPrompt
 	end
 
-	return nil
+	local instancesFolder = getEvidenceInstancesFolder()
+	scanForPrompt(instancesFolder, 25)
+	if bestPrompt then
+		return bestPrompt
+	end
+
+	if nearPos then
+		scanForPrompt(workspace, 22)
+	end
+	return bestPrompt
+end
+
+local function firePromptHelper(prompt)
+	if type(fireproximityprompt) == "function" then
+		pcall(function()
+			fireproximityprompt(prompt)
+		end)
+	end
 end
 
 local function holdPromptLegit(prompt, standPos)
@@ -940,7 +977,8 @@ local function holdPromptLegit(prompt, standPos)
 		return false
 	end
 
-	local realHold = math.max(prompt.HoldDuration or 0, 0.7) + randomBetween(0.4, 0.75)
+	local baseHold = tonumber(prompt.HoldDuration) or 0
+	local realHold = math.clamp(baseHold, 0.35, 3.0) + randomBetween(0.2, 0.45)
 	local keyCode = typeof(prompt.KeyboardKeyCode) == "EnumItem" and prompt.KeyboardKeyCode or Enum.KeyCode.E
 
 	pcall(function()
@@ -953,6 +991,7 @@ local function holdPromptLegit(prompt, standPos)
 	end
 
 	local holdStart = os.clock()
+	local firedFallback = false
 	while (os.clock() - holdStart) < realHold do
 		if not screenGui.Parent or not prompt.Parent or not prompt.Enabled then
 			break
@@ -960,8 +999,14 @@ local function holdPromptLegit(prompt, standPos)
 		if typeof(standPos) == "Vector3" then
 			holdPosition(standPos)
 		end
-		task.wait(0.15)
+		if not firedFallback and (os.clock() - holdStart) >= math.max(baseHold * 0.6, 0.25) then
+			firedFallback = true
+			firePromptHelper(prompt)
+		end
+		task.wait(0.12)
 	end
+
+	firePromptHelper(prompt)
 
 	pcall(function()
 		prompt:InputHoldEnd()
@@ -975,16 +1020,16 @@ local function holdPromptLegit(prompt, standPos)
 	return true
 end
 
-local function getUnderStandPos(itemPos)
-	return itemPos + Vector3.new(0, underEvidenceOffset, 0)
+local function getUnderStandPos(itemPos, yOffset)
+	return itemPos + Vector3.new(0, yOffset or underEvidenceOffset, 0)
 end
 
-local function keepUnderItemIfDrifted(item, fallbackPos)
+local function keepUnderItemIfDrifted(item, fallbackPos, yOffset)
 	local targetPos = (item and item.Parent and getInstancePosition(item)) or fallbackPos
 	if not targetPos then
 		return nil
 	end
-	local standPos = getUnderStandPos(targetPos)
+	local standPos = getUnderStandPos(targetPos, yOffset)
 	local hrp = getAliveHrp()
 	if not hrp then
 		hrp = ensureAliveHrp(6)
@@ -997,6 +1042,41 @@ local function keepUnderItemIfDrifted(item, fallbackPos)
 	return standPos
 end
 
+local function attemptCollectOnce(item, pos, yOffset)
+	local startingBag = getBackpackCount()
+	local prompt = findCollectPrompt(item, pos)
+	local anchorPos = pos
+	if prompt then
+		local pPos = getInstancePosition(prompt.Parent) or getInstancePosition(prompt)
+		if pPos then
+			anchorPos = pPos
+		end
+	end
+
+	local currentStand = keepUnderItemIfDrifted(item, anchorPos, yOffset) or getUnderStandPos(anchorPos, yOffset)
+
+	if prompt then
+		setStateText("Collecting evidence...")
+		holdPromptLegit(prompt, currentStand)
+	else
+		setStateText("Pressing E...")
+		if VirtualInputManager then
+			pcall(function()
+				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+				task.wait(randomBetween(0.7, 1.0))
+				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+			end)
+		end
+	end
+
+	task.wait(0.45)
+	local currentBag = getBackpackCount()
+	local gainedItem = (startingBag ~= nil and currentBag ~= nil and currentBag > startingBag)
+		or (not item or not item.Parent)
+
+	return gainedItem
+end
+
 local function collectItemLegit(item, singleOnly, useInstantTp)
 	local hrp = ensureAliveHrp(8)
 	local pos = getInstancePosition(item)
@@ -1006,7 +1086,7 @@ local function collectItemLegit(item, singleOnly, useInstantTp)
 	end
 
 	local startingBag = getBackpackCount()
-	local standPos = getUnderStandPos(pos)
+	local standPos = getUnderStandPos(pos, underEvidenceOffset)
 	local distToTarget = (standPos - hrp.Position).Magnitude
 	local shouldTp = useInstantTp == true or distToTarget >= farEvidenceTpThreshold
 	local arrived = false
@@ -1024,23 +1104,19 @@ local function collectItemLegit(item, singleOnly, useInstantTp)
 	end
 
 	if singleOnly then
-		task.wait(randomBetween(0.8, 1.3))
-		standPos = keepUnderItemIfDrifted(item, pos) or standPos
-		local prompt = findCollectPrompt(item)
-		if prompt then
-			holdPromptLegit(prompt, standPos)
-		end
+		task.wait(randomBetween(0.35, 0.6))
+		attemptCollectOnce(item, pos, underEvidenceOffset)
 		return true, false
 	end
 
 	if hasPlayerNearPosition(pos, playerDetectRadius) then
 		local skipWaitStart = os.clock()
-		while (os.clock() - skipWaitStart) < 1.4 do
+		while (os.clock() - skipWaitStart) < 1.2 do
 			if not autoGather or not screenGui.Parent or isBackpackFull() or #getPlayerTools() == 1 then
 				break
 			end
-			keepUnderItemIfDrifted(item, pos)
-			setStateText(string.format("Player near! Skipping in %.1fs", 1.4 - (os.clock() - skipWaitStart)))
+			keepUnderItemIfDrifted(item, pos, underEvidenceOffset)
+			setStateText(string.format("Player near! Skipping in %.1fs", 1.2 - (os.clock() - skipWaitStart)))
 			task.wait(0.15)
 		end
 
@@ -1050,52 +1126,49 @@ local function collectItemLegit(item, singleOnly, useInstantTp)
 		end
 	end
 
-	local settleDelay = randomBetween(1.8, 2.8)
+	local settleDelay = randomBetween(0.6, 1.0)
 	local settleStart = os.clock()
 	while (os.clock() - settleStart) < settleDelay do
 		if not autoGather or not screenGui.Parent or isBackpackFull() or #getPlayerTools() == 1 then
 			return false, false
 		end
-		keepUnderItemIfDrifted(item, pos)
+		keepUnderItemIfDrifted(item, pos, underEvidenceOffset)
 		setStateText(string.format("Under item... (%.1fs)", settleDelay - (os.clock() - settleStart)))
-		task.wait(0.2)
+		task.wait(0.15)
 	end
 
 	if #getPlayerTools() == 1 then
 		return false, false
 	end
 
-	local currentStand = keepUnderItemIfDrifted(item, pos) or standPos
-	local prompt = findCollectPrompt(item)
-	if prompt then
-		setStateText("Collecting evidence...")
-		holdPromptLegit(prompt, currentStand)
-	elseif VirtualInputManager then
-		setStateText("Interacting...")
-		pcall(function()
-			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-			task.wait(randomBetween(1.0, 1.5))
-			VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-		end)
+	local gainedItem = attemptCollectOnce(item, pos, underEvidenceOffset)
+	if not gainedItem and item and item.Parent and autoGather and not isBackpackFull() and #getPlayerTools() ~= 1 then
+		local retryPos = getInstancePosition(item) or pos
+		gainedItem = attemptCollectOnce(item, retryPos, -1.5)
 	end
 
-	local cooldownDuration = randomBetween(8, 9)
-	local cooldownStart = os.clock()
-	while (os.clock() - cooldownStart) < cooldownDuration do
-		if not autoGather or not screenGui.Parent or isBackpackFull() or #getPlayerTools() == 1 then
-			break
-		end
-		local remaining = cooldownDuration - (os.clock() - cooldownStart)
-		setStateText(string.format("Waiting next... (%.1fs)", remaining))
-		keepUnderItemIfDrifted(item, pos)
-		task.wait(0.25)
-	end
-
-	local currentBag = getBackpackCount()
-	local gainedItem = (startingBag ~= nil and currentBag ~= nil and currentBag > startingBag)
+	local finalBag = getBackpackCount()
+	local confirmedGain = gainedItem
+		or (startingBag ~= nil and finalBag ~= nil and finalBag > startingBag)
 		or (not item or not item.Parent)
 
-	return gainedItem, false
+	if confirmedGain then
+		local cooldownDuration = randomBetween(5.5, 6.5)
+		local cooldownStart = os.clock()
+		while (os.clock() - cooldownStart) < cooldownDuration do
+			if not autoGather or not screenGui.Parent or isBackpackFull() or #getPlayerTools() == 1 then
+				break
+			end
+			local remaining = cooldownDuration - (os.clock() - cooldownStart)
+			setStateText(string.format("Next in %.1fs...", remaining))
+			if item and item.Parent then
+				keepUnderItemIfDrifted(item, pos, underEvidenceOffset)
+			end
+			task.wait(0.25)
+		end
+	end
+
+	return confirmedGain, false
 end
 
 local function triggerDepositLegit(standPos)
@@ -1115,6 +1188,8 @@ local function triggerDepositLegit(standPos)
 		end)
 	end
 end
+-- PART 3: Main Loops, 4s Post-Deposit Wait, Front Man TP Spam, Buttons & Cleanup
+
 task.spawn(function()
 	while screenGui.Parent do
 		pcall(refreshStatusAndEsp)
@@ -1179,7 +1254,7 @@ task.spawn(function()
 						elseif skippedDueToPlayer then
 							skippedItems[item] = true
 						else
-							task.wait(randomBetween(1.5, 2.5))
+							task.wait(randomBetween(0.8, 1.4))
 						end
 					end
 
@@ -1267,7 +1342,7 @@ gatherButton.MouseButton1Click:Connect(function()
 	end
 	setNoclipEnabled(autoGather)
 	setFloatHoldEnabled(autoGather)
-	setStateText(autoGather and "Started (-5.5 Under)" or "Stopped")
+	setStateText(autoGather and "Started (-3.8 Under)" or "Stopped")
 end)
 
 espButton.MouseButton1Click:Connect(function()
@@ -1324,7 +1399,7 @@ if autoGather then
 	updateFrontManHitboxes()
 	setNoclipEnabled(true)
 	setFloatHoldEnabled(true)
-	setStateText("Restored Auto Gather")
+	setStateText("Restored Auto Gather [Part 3]")
 end
 refreshStatusAndEsp()
 
