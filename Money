@@ -115,7 +115,7 @@ end
 
 local configFileName = "PlainEvidenceGui_Config.json"
 local savedConfig = {
-	autoGather = false,
+	autoGather = true,
 	evidenceEsp = false,
 	antiAfk = false
 }
@@ -133,7 +133,9 @@ local function loadSavedConfig()
 				return HttpService:JSONDecode(raw)
 			end)
 			if decodedOk and type(decoded) == "table" then
-				savedConfig.autoGather = decoded.autoGather == true
+				if decoded.autoGather ~= nil then
+					savedConfig.autoGather = decoded.autoGather == true
+				end
 				savedConfig.evidenceEsp = decoded.evidenceEsp == true
 				savedConfig.antiAfk = decoded.antiAfk == true
 			end
@@ -193,11 +195,12 @@ local noclipEnabled = false
 local floatHoldActive = false
 local antiAfk = savedConfig.antiAfk
 
-local waitSpotPos = Vector3.new(6310, -116, 5659)
+local waitSpotPos = Vector3.new(7776, 49, 4066)
 local deliverPos = nil
 local manualDeliverOverride = false
 local playerDetectRadius = 35
-local moveSpeed = 44
+local farEvidenceTpThreshold = 250
+local moveSpeed = 75
 local postDepositWait = 10
 local frontManHitboxSize = Vector3.new(100, 100, 100)
 local floatY = nil
@@ -642,7 +645,7 @@ local function slowGlideTo(targetPos, stopIfManual)
 			break
 		end
 
-		local currentSpeed = moveSpeed * randomBetween(0.9, 1.05)
+		local currentSpeed = moveSpeed * randomBetween(0.92, 1.06)
 		local stepDist = math.min(remaining, currentSpeed * math.clamp(dt, 0.005, 0.06))
 		local nextPos = hrp.Position + offset.Unit * stepDist
 		hrp.AssemblyLinearVelocity = Vector3.zero
@@ -953,10 +956,12 @@ local function collectItemLegit(item, singleOnly, useInstantTp)
 
 	local startingBag = getBackpackCount()
 	local standPos = getUnderStandPos(pos)
+	local distToTarget = (standPos - hrp.Position).Magnitude
+	local shouldTp = useInstantTp == true or distToTarget >= farEvidenceTpThreshold
 	local arrived = false
 
-	if useInstantTp then
-		setStateText("TP under " .. string.sub(tostring(item.Name), 1, 8))
+	if shouldTp then
+		setStateText(string.format("TP (%d) under %s", math.floor(distToTarget), string.sub(tostring(item.Name), 1, 8)))
 		arrived = instantSnapTo(standPos)
 	else
 		setStateText("Gliding under " .. string.sub(tostring(item.Name), 1, 8))
@@ -1218,7 +1223,7 @@ gatherButton.MouseButton1Click:Connect(function()
 	end
 	setNoclipEnabled(autoGather)
 	setFloatHoldEnabled(autoGather)
-	setStateText(autoGather and "Started (Closest -3.2)" or "Stopped")
+	setStateText(autoGather and "Started (75 Glide)" or "Stopped")
 end)
 
 espButton.MouseButton1Click:Connect(function()
