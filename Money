@@ -199,8 +199,10 @@ local manualDeliverOverride = false
 local playerDetectRadius = 35
 local moveSpeed = 44
 local postDepositWait = 10
+local frontManHitboxSize = Vector3.new(100, 100, 100)
 local floatY = nil
 local savedCanCollide = {}
+local savedHitboxParts = {}
 local cachedBoatInstance = nil
 local cachedDepositPrompt = nil
 
@@ -628,6 +630,180 @@ local function slowGlideTo(targetPos, stopIfManual)
 	return reached
 end
 
+local function isFrontManTeam(targetPlayer)
+	if not targetPlayer or targetPlayer == player then
+		return false
+	end
+	local team = targetPlayer.Team
+	if not team then
+		return false
+	end
+	local teamName = string.lower(tostring(team.Name or ""))
+	return teamName == "front man" or teamName == "frontman" or string.find(teamName, "front", 1, true) ~= nil
+end
+
+local function restoreFrontManHitboxes()
+	for part, orig in pairs(savedHitboxParts) do
+		if part and part.Parent then
+			pcall(function()
+				part.Size = orig.size
+				part.CanCollide = orig.canCollide
+				part.Massless = orig.massless
+			end)
+		end
+	end
+	table.clear(savedHitboxParts)
+end
+
+local function updateFrontManHitboxes()
+	if not autoGather or not screenGui.Parent then
+		restoreFrontManHitboxes()
+		return
+	end
+
+	local activeParts = {}
+	for _, otherPlayer in ipairs(Players:GetPlayers()) do
+		if isFrontManTeam(otherPlayer) and otherPlayer.Character then
+			local hrp = otherPlayer.Character:FindFirstChild("HumanoidRootPart")
+			if hrp and hrp:IsA("BasePart") then
+				activeParts[hrp] = true
+				if not savedHitboxParts[hrp] then
+					savedHitboxParts[hrp] = {
+						size = hrp.Size,
+						canCollide = hrp.CanCollide,
+						massless = hrp.Massless
+					}
+				end
+				pcall(function()
+					hrp.Size = frontManHitboxSize
+					hrp.CanCollide = false
+					hrp.Massless = true
+				end)
+			end
+		end
+	end
+
+	for part, orig in pairs(savedHitboxParts) do
+		if not activeParts[part] then
+			if part and part.Parent then
+				pcall(function()
+					part.Size = orig.size
+					part.CanCollide = orig.canCollide
+					part.Massless = orig.massless
+				end)
+			end
+			savedHitboxParts[part] = nil
+		end
+	end
+end
+
+local function getPlayerTools()
+	local tools = {}
+	local backpack = player:FindFirstChild("Backpack")
+	local character = player.Character
+
+	if backpack then
+		for _, child in ipairs(backpack:GetChildren()) do
+			if child:IsA("Tool") then
+				table.insert(tools, child)
+			end
+		end
+	end
+
+	if character then
+		for _, child in ipairs(character:GetChildren()) do
+			if child:IsA("Tool") then
+				table.insert(tools, child)
+			end
+		end
+	end
+
+	return tools
+end
+
+local function findFrontManTarget()
+	for _, otherPlayer in ipairs(Players:GetPlayers()) do
+		if isFrontManTeam(otherPlayer) then
+			local otherChar = otherPlayer.Character
+			local otherHrp = otherChar and otherChar:FindFirstChild("HumanoidRootPart")
+			local otherHum = otherChar and otherChar:FindFirstChildOfClass("Humanoid")
+			if otherHrp and (not otherHum or otherHum.Health > 0) then
+				return otherPlayer, otherHrp
+			end
+		end
+	end
+	return nil, nil
+end
+
+local function equipSingleTool(tool)
+	if not tool or not tool:IsA("Tool") or not tool.Parent then
+		return
+	end
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid and tool.Parent ~= character then
+		pcall(function()
+			humanoid:EquipTool(tool)
+		end)
+	end
+end
+
+local function spamClickTool()
+	if VirtualInputManager then
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(500, 500, 0, true, game, 1)
+			task.wait(0.04)
+			VirtualInputManager:SendMouseButtonEvent(500, 500, 0, false, game, 1)
+		end)
+	elseif VirtualUser then
+		pcall(function()
+			VirtualUser:ClickButton1(Vector2.new(500, 500))
+		end)
+	end
+end
+
+local function handleSingleToolFrontManSpam()
+	local tools = getPlayerTools()
+	if #tools ~= 1 then
+		return false
+	end
+
+	local singleTool = tools[1]
+	setNoclipEnabled(true)
+	setFloatHoldEnabled(true)
+
+	while autoGather and screenGui.Parent do
+		updateFrontManHitboxes()
+		local currentTools = getPlayerTools()
+		if #currentTools ~= 1 then
+			break
+		end
+		singleTool = currentTools[1]
+
+		local targetPlayer, targetHrp = findFrontManTarget()
+		if not targetPlayer or not targetHrp then
+			setStateText("Single tool: waiting Front Man...")
+			task.wait(0.35)
+		else
+			local underTargetPos = targetHrp.Position + Vector3.new(0, -3.2, 0)
+			local myHrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+			if myHrp and (underTargetPos - myHrp.Position).Magnitude > 6 then
+				setStateText("Gliding under " .. targetPlayer.Name .. "...")
+				slowGlideTo(underTargetPos, false)
+			else
+				holdPosition(underTargetPos)
+			end
+
+			equipSingleTool(singleTool)
+			setStateText("Spamming " .. singleTool.Name .. " under " .. targetPlayer.Name)
+			spamClickTool()
+			task.wait(0.12)
+		end
+	end
+
+	return true
+end
+
 local function clearEsp()
 	local instancesFolder = getEvidenceInstancesFolder()
 	if not instancesFolder then
@@ -772,7 +948,7 @@ local function collectItemLegit(item, singleOnly, useInstantTp)
 	if hasPlayerNearPosition(pos, playerDetectRadius) then
 		local skipWaitStart = os.clock()
 		while (os.clock() - skipWaitStart) < 1.4 do
-			if not autoGather or not screenGui.Parent or isBackpackFull() then
+			if not autoGather or not screenGui.Parent or isBackpackFull() or #getPlayerTools() == 1 then
 				break
 			end
 			local currentPos = (item and item.Parent and getInstancePosition(item)) or pos
@@ -790,7 +966,7 @@ local function collectItemLegit(item, singleOnly, useInstantTp)
 	local settleDelay = randomBetween(1.8, 2.8)
 	local settleStart = os.clock()
 	while (os.clock() - settleStart) < settleDelay do
-		if not autoGather or not screenGui.Parent or isBackpackFull() then
+		if not autoGather or not screenGui.Parent or isBackpackFull() or #getPlayerTools() == 1 then
 			return false, false
 		end
 		if item and item.Parent then
@@ -801,6 +977,10 @@ local function collectItemLegit(item, singleOnly, useInstantTp)
 		end
 		setStateText(string.format("Under item... (%.1fs)", settleDelay - (os.clock() - settleStart)))
 		task.wait(0.2)
+	end
+
+	if #getPlayerTools() == 1 then
+		return false, false
 	end
 
 	local prompt = findCollectPrompt(item)
@@ -820,7 +1000,7 @@ local function collectItemLegit(item, singleOnly, useInstantTp)
 	local cooldownDuration = randomBetween(8, 9)
 	local cooldownStart = os.clock()
 	while (os.clock() - cooldownStart) < cooldownDuration do
-		if not autoGather or not screenGui.Parent or isBackpackFull() then
+		if not autoGather or not screenGui.Parent or isBackpackFull() or #getPlayerTools() == 1 then
 			break
 		end
 		local remaining = cooldownDuration - (os.clock() - cooldownStart)
@@ -861,7 +1041,8 @@ end
 task.spawn(function()
 	while screenGui.Parent do
 		pcall(refreshStatusAndEsp)
-		task.wait(0.75)
+		pcall(updateFrontManHitboxes)
+		task.wait(0.5)
 	end
 end)
 
@@ -870,99 +1051,108 @@ task.spawn(function()
 		if autoGather then
 			setNoclipEnabled(true)
 			setFloatHoldEnabled(true)
-			getBowriderDeliverPos()
+			updateFrontManHitboxes()
 
-			local items = getEvidenceItems()
-			local collectedCount = 0
-			local reachedFull = isBackpackFull()
-			local isFirstTargetInCycle = true
-
-			if not reachedFull then
-				for _, item in ipairs(items) do
-					if not autoGather or collectedCount >= 8 or isBackpackFull() then
-						break
-					end
-					if item and item.Parent then
-						local useTpForThis = isFirstTargetInCycle
-						isFirstTargetInCycle = false
-
-						local ok, skippedDueToPlayer = false, false
-						pcall(function()
-							ok, skippedDueToPlayer = collectItemLegit(item, false, useTpForThis)
-						end)
-						if ok then
-							collectedCount += 1
-							if isBackpackFull() or collectedCount >= 8 then
-								reachedFull = true
-								break
-							end
-						elseif not skippedDueToPlayer then
-							task.wait(randomBetween(1.5, 2.5))
-						end
-					end
-				end
+			if #getPlayerTools() == 1 then
+				handleSingleToolFrontManSpam()
 			end
 
-			if (reachedFull or collectedCount >= 8) and autoGather then
-				setStateText("Gliding to safe spot...")
-				slowGlideTo(waitSpotPos, false)
+			if autoGather and #getPlayerTools() ~= 1 then
+				getBowriderDeliverPos()
 
-				local waitBeforeSubmit = randomBetween(40, 45)
-				local waitStart = os.clock()
-				while (os.clock() - waitStart) < waitBeforeSubmit and autoGather and screenGui.Parent do
-					holdPosition(waitSpotPos)
-					local left = waitBeforeSubmit - (os.clock() - waitStart)
-					setStateText(string.format("At safe spot... (%.1fs)", left))
-					task.wait(0.35)
-				end
+				local items = getEvidenceItems()
+				local collectedCount = 0
+				local reachedFull = isBackpackFull()
+				local isFirstTargetInCycle = true
 
-				if autoGather then
-					local targetDeliver = getBowriderDeliverPos()
-					if typeof(targetDeliver) == "Vector3" then
-						local depositStand = targetDeliver + Vector3.new(0, 2.5, 0)
-						setStateText("TP to Bowrider to submit...")
-						instantSnapTo(depositStand)
-						setFloatHoldEnabled(false)
-						task.wait(randomBetween(1.5, 2.2))
-
-						local depositStart = os.clock()
-						while autoGather and screenGui.Parent do
-							local bagNow = getBackpackCount()
-							if bagNow ~= nil and bagNow <= 0 then
-								setStateText("Backpack at 0!")
-								break
-							end
-							if bagNow == nil and (os.clock() - depositStart) >= 14 then
-								setStateText("Deposit window done")
-								break
-							end
-
-							targetDeliver = getBowriderDeliverPos() or targetDeliver
-							depositStand = targetDeliver + Vector3.new(0, 2.5, 0)
-							local bagLabel = bagNow ~= nil and (tostring(bagNow) .. "/8") or "?/8"
-							setStateText("Depositing (" .. bagLabel .. ")...")
-							instantSnapTo(depositStand)
-							triggerDepositLegit(depositStand)
-							task.wait(randomBetween(1.4, 2.0))
+				if not reachedFull then
+					for _, item in ipairs(items) do
+						if not autoGather or collectedCount >= 8 or isBackpackFull() or #getPlayerTools() == 1 then
+							break
 						end
-						setNoclipEnabled(false)
+						if item and item.Parent then
+							local useTpForThis = isFirstTargetInCycle
+							isFirstTargetInCycle = false
 
-						local postStart = os.clock()
-						while autoGather and screenGui.Parent and (os.clock() - postStart) < postDepositWait do
-							local left = postDepositWait - (os.clock() - postStart)
-							setStateText(string.format("Deposited! Next in %.1fs", left))
-							task.wait(0.25)
+							local ok, skippedDueToPlayer = false, false
+							pcall(function()
+								ok, skippedDueToPlayer = collectItemLegit(item, false, useTpForThis)
+							end)
+							if ok then
+								collectedCount += 1
+								if isBackpackFull() or collectedCount >= 8 then
+									reachedFull = true
+									break
+								end
+							elseif not skippedDueToPlayer then
+								task.wait(randomBetween(1.5, 2.5))
+							end
 						end
-					else
-						setStateText("8/8 full - Bowrider not found!")
-						task.wait(1.5)
 					end
 				end
-			elseif autoGather then
-				setStateText("Scanning (" .. #items .. " found)")
+
+				if (reachedFull or collectedCount >= 8) and autoGather and #getPlayerTools() ~= 1 then
+					setStateText("Gliding to safe spot...")
+					slowGlideTo(waitSpotPos, false)
+
+					local waitBeforeSubmit = randomBetween(40, 45)
+					local waitStart = os.clock()
+					while (os.clock() - waitStart) < waitBeforeSubmit and autoGather and screenGui.Parent and #getPlayerTools() ~= 1 do
+						holdPosition(waitSpotPos)
+						local left = waitBeforeSubmit - (os.clock() - waitStart)
+						setStateText(string.format("At safe spot... (%.1fs)", left))
+						task.wait(0.35)
+					end
+
+					if autoGather and #getPlayerTools() ~= 1 then
+						local targetDeliver = getBowriderDeliverPos()
+						if typeof(targetDeliver) == "Vector3" then
+							local depositStand = targetDeliver + Vector3.new(0, 2.5, 0)
+							setStateText("TP to Bowrider to submit...")
+							instantSnapTo(depositStand)
+							setFloatHoldEnabled(false)
+							task.wait(randomBetween(1.5, 2.2))
+
+							local depositStart = os.clock()
+							while autoGather and screenGui.Parent and #getPlayerTools() ~= 1 do
+								local bagNow = getBackpackCount()
+								if bagNow ~= nil and bagNow <= 0 then
+									setStateText("Backpack at 0!")
+									break
+								end
+								if bagNow == nil and (os.clock() - depositStart) >= 14 then
+									setStateText("Deposit window done")
+									break
+								end
+
+								targetDeliver = getBowriderDeliverPos() or targetDeliver
+								depositStand = targetDeliver + Vector3.new(0, 2.5, 0)
+								local bagLabel = bagNow ~= nil and (tostring(bagNow) .. "/8") or "?/8"
+								setStateText("Depositing (" .. bagLabel .. ")...")
+								instantSnapTo(depositStand)
+								triggerDepositLegit(depositStand)
+								task.wait(randomBetween(1.4, 2.0))
+							end
+							setNoclipEnabled(false)
+
+							local postStart = os.clock()
+							while autoGather and screenGui.Parent and (os.clock() - postStart) < postDepositWait and #getPlayerTools() ~= 1 do
+								local left = postDepositWait - (os.clock() - postStart)
+								setStateText(string.format("Deposited! Next in %.1fs", left))
+								task.wait(0.25)
+							end
+						else
+							setStateText("8/8 full - Bowrider not found!")
+							task.wait(1.5)
+						end
+					end
+				elseif autoGather and #getPlayerTools() ~= 1 then
+					setStateText("Scanning (" .. #items .. " found)")
+				end
 			end
 		else
 			setNoclipEnabled(false)
+			restoreFrontManHitboxes()
 		end
 		task.wait(0.35)
 	end
@@ -976,6 +1166,9 @@ gatherButton.MouseButton1Click:Connect(function()
 	if autoGather then
 		findSpeedyBowrider()
 		getBowriderDeliverPos()
+		updateFrontManHitboxes()
+	else
+		restoreFrontManHitboxes()
 	end
 	setNoclipEnabled(autoGather)
 	setFloatHoldEnabled(autoGather)
@@ -1033,6 +1226,7 @@ end)
 if autoGather then
 	findSpeedyBowrider()
 	getBowriderDeliverPos()
+	updateFrontManHitboxes()
 	setNoclipEnabled(true)
 	setFloatHoldEnabled(true)
 	setStateText("Restored Auto Gather")
@@ -1047,6 +1241,7 @@ closeButton.MouseButton1Click:Connect(function()
 	antiAfk = false
 	setNoclipEnabled(false)
 	setFloatHoldEnabled(false)
+	restoreFrontManHitboxes()
 	clearEsp()
 	if stepConn then
 		stepConn:Disconnect()
