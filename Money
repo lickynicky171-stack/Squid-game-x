@@ -1,4 +1,6 @@
--- PART 1: Lobby/Prestige Check, Detective Kit Check, Auto-Gather Default ON, Config & GUI
+-- ============================================================================
+-- PART 1: Config, State & Persistence
+-- ============================================================================
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -7,378 +9,257 @@ local VirtualInputManager = game:GetService("VirtualInputManager")
 local VirtualUser = game:GetService("VirtualUser")
 local HttpService = game:GetService("HttpService")
 
-local player = Players.LocalPlayer or Players.PlayerAdded:Wait()
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
-local registerOrPrestigeSpot = Vector3.new(315, 18, -627)
+local Config = {
+	GuiName = "PlainEvidenceGui",
+	FileName = "PlainEvidenceGui_Config.json",
+	LobbyWaitPos = Vector3.new(315, 18, -627),
+	SafeSpotPos = Vector3.new(7776, 49, 4066),
+	DetectiveKit = { "Disguise", "Hint", "MPS-5", "Smoke Grenade" },
+	PlayerDetectRadius = 35,
+	FarTpThreshold = 250,
+	UnderOffset = -3.8,
+	DepositYOffset = 2.5,
+	MoveSpeed = 50,
+	PostCollectCooldown = 6.9,
+	SafeWaitMin = 50,
+	SafeWaitMax = 56,
+	PostDepositWait = 4,
+	TargetHitboxSize = Vector3.new(100, 100, 100),
+	VisibleHitboxTransparency = 0.7
+}
 
-local function hasInGameWorkspaceFolders()
-	if workspace:FindFirstChild("Catch") ~= nil then
-		return true
-	end
-	if workspace:FindFirstChild("Island") ~= nil then
-		return true
-	end
-	if workspace:FindFirstChild("BloodCache") ~= nil then
-		return true
-	end
+local State = {
+	autoGather = true,
+	evidenceEsp = false,
+	showHitboxes = false,
+	antiAfk = false,
+	noclipEnabled = false,
+	floatHoldActive = false,
+	isGliding = false,
+	floatY = nil,
+	lockedPos = nil,
+	deliverPos = nil,
+	manualDeliverOverride = false,
+	cachedBodyParts = {},
+	savedCanCollide = {},
+	savedHitboxParts = {},
+	cachedBoatInstance = nil,
+	cachedDepositPrompt = nil,
+	cachedBackpackLabel = nil,
+	connections = {},
+	charConnections = {},
+	screenGui = nil,
+	ui = {}
+}
 
-	local dataFolder = workspace:FindFirstChild("Data")
-	if dataFolder and dataFolder:FindFirstChild("Detective") ~= nil then
-		return true
-	end
-
-	return false
+local function randomBetween(minVal, maxVal)
+	local sMin = math.floor(minVal * 100)
+	local sMax = math.floor(maxVal * 100)
+	return math.random(sMin, sMax) / 100
 end
 
-local function hasRegisterOrPrestige()
-	if hasInGameWorkspaceFolders() then
+function State.track(conn)
+	if conn then
+		table.insert(State.connections, conn)
+	end
+	return conn
+end
+
+function State.clearCharConnections()
+	for _, conn in ipairs(State.charConnections) do
+		if conn and conn.Connected then
+			pcall(function()
+				conn:Disconnect()
+			end)
+		end
+	end
+	table.clear(State.charConnections)
+end
+
+function State.disconnectAll()
+	State.clearCharConnections()
+	for _, conn in ipairs(State.connections) do
+		if conn and conn.Connected then
+			pcall(function()
+				conn:Disconnect()
+			end)
+		end
+	end
+	table.clear(State.connections)
+end
+
+function Config.load()
+	local data = { autoGather = true, evidenceEsp = false, showHitboxes = false, antiAfk = false }
+	if type(isfile) == "function" and type(readfile) == "function" then
+		local ok, raw = pcall(function()
+			return isfile(Config.FileName) and readfile(Config.FileName) or nil
+		end)
+		if ok and type(raw) == "string" and #raw > 0 then
+			local decOk, decoded = pcall(function()
+				return HttpService:JSONDecode(raw)
+			end)
+			if decOk and type(decoded) == "table" then
+				if decoded.autoGather ~= nil then
+					data.autoGather = decoded.autoGather == true
+				end
+				data.evidenceEsp = decoded.evidenceEsp == true
+				data.showHitboxes = decoded.showHitboxes == true
+				data.antiAfk = decoded.antiAfk == true
+			end
+		end
+	end
+	State.autoGather = data.autoGather
+	State.evidenceEsp = data.evidenceEsp
+	State.showHitboxes = data.showHitboxes
+	State.antiAfk = data.antiAfk
+end
+
+function Config.save()
+	if type(writefile) == "function" then
+		pcall(function()
+			local payload = HttpService:JSONEncode({
+				autoGather = State.autoGather,
+				evidenceEsp = State.evidenceEsp,
+				showHitboxes = State.showHitboxes,
+				antiAfk = State.antiAfk
+			})
+			writefile(Config.FileName, payload)
+		end)
+	end
+end
+-- ============================================================================
+-- PART 2: World & Map Helpers
+-- ============================================================================
+
+local World = {}
+
+function World.hasInGameFolders()
+	if workspace:FindFirstChild("Catch") or workspace:FindFirstChild("Island") or workspace:FindFirstChild("BloodCache") then
+		return true
+	end
+	local dataFolder = workspace:FindFirstChild("Data")
+	return dataFolder ~= nil and dataFolder:FindFirstChild("Detective") ~= nil
+end
+
+function World.hasRegisterOrPrestige()
+	if World.hasInGameFolders() then
 		return false
 	end
-
 	if workspace:FindFirstChild("PrestigeDoor") ~= nil then
 		return true
 	end
-
 	local mapFolder = workspace:FindFirstChild("Map")
-	if mapFolder and mapFolder:FindFirstChild("Register") ~= nil then
-		return true
-	end
-
-	return false
+	return mapFolder ~= nil and mapFolder:FindFirstChild("Register") ~= nil
 end
 
-local function waitAtRegisterSpotUntilInGame()
-	while hasRegisterOrPrestige() and not hasInGameWorkspaceFolders() do
-		pcall(function()
-			local char = player.Character or player.CharacterAdded:Wait()
-			local hrp = char:WaitForChild("HumanoidRootPart", 10)
-			if hrp then
-				hrp.Anchored = false
-				hrp.AssemblyLinearVelocity = Vector3.zero
-				hrp.AssemblyAngularVelocity = Vector3.zero
-				char:PivotTo(CFrame.new(registerOrPrestigeSpot))
-				hrp.CFrame = CFrame.new(registerOrPrestigeSpot)
-			end
-		end)
-		task.wait(1)
-	end
-end
-
-if hasRegisterOrPrestige() then
-	waitAtRegisterSpotUntilInGame()
-end
-
-local detectiveKitItems = {
-	"Disguise",
-	"Hint",
-	"MPS-5",
-	"Smoke Grenade"
-}
-
-local function hasAllDetectiveItems()
-	local backpack = player:FindFirstChild("Backpack")
-	local starterGear = player:FindFirstChild("StarterGear")
-	local character = player.Character
-
-	local function hasItemInContainer(container, itemName)
-		if not container then
-			return false
-		end
-		return container:FindFirstChild(itemName) ~= nil
-	end
-
-	for _, itemName in ipairs(detectiveKitItems) do
-		local found = hasItemInContainer(backpack, itemName)
-			or hasItemInContainer(starterGear, itemName)
-			or hasItemInContainer(character, itemName)
+function World.hasAllDetectiveItems()
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	local starterGear = LocalPlayer:FindFirstChild("StarterGear")
+	local character = LocalPlayer.Character
+	for _, itemName in ipairs(Config.DetectiveKit) do
+		local found = (backpack and backpack:FindFirstChild(itemName))
+			or (starterGear and starterGear:FindFirstChild(itemName))
+			or (character and character:FindFirstChild(itemName))
 		if not found then
 			return false
 		end
 	end
-
 	return true
 end
 
-if not hasAllDetectiveItems() then
+function World.ensureDetectiveKit()
+	if World.hasAllDetectiveItems() then
+		return true
+	end
 	pcall(function()
-		local remotesFolder = ReplicatedStorage:FindFirstChild("Remotes")
-		local purchaseDetective = remotesFolder and remotesFolder:FindFirstChild("PurchaseDetective")
-		if purchaseDetective then
-			purchaseDetective:InvokeServer()
+		local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+		local purchase = remotes and remotes:FindFirstChild("PurchaseDetective")
+		if purchase then
+			purchase:InvokeServer()
 		end
 	end)
+	return World.hasAllDetectiveItems()
 end
 
-local playerGui = player:WaitForChild("PlayerGui")
-
-if playerGui:FindFirstChild("PlainEvidenceGui") then
-	playerGui.PlainEvidenceGui:Destroy()
-end
-
-local configFileName = "PlainEvidenceGui_Config.json"
-local savedConfig = {
-	autoGather = true,
-	evidenceEsp = false,
-	antiAfk = false
-}
-
-local function loadSavedConfig()
-	if type(isfile) == "function" and type(readfile) == "function" then
-		local ok, raw = pcall(function()
-			if isfile(configFileName) then
-				return readfile(configFileName)
-			end
-			return nil
-		end)
-		if ok and type(raw) == "string" and #raw > 0 then
-			local decodedOk, decoded = pcall(function()
-				return HttpService:JSONDecode(raw)
-			end)
-			if decodedOk and type(decoded) == "table" then
-				if decoded.autoGather ~= nil then
-					savedConfig.autoGather = decoded.autoGather == true
-				end
-				savedConfig.evidenceEsp = decoded.evidenceEsp == true
-				savedConfig.antiAfk = decoded.antiAfk == true
-			end
-		end
-	end
-end
-
-local function saveCurrentConfig()
-	if type(writefile) == "function" then
-		pcall(function()
-			local encoded = HttpService:JSONEncode(savedConfig)
-			writefile(configFileName, encoded)
-		end)
-	end
-end
-
-loadSavedConfig()
-
-local screenGui = Instance.new("ScreenGui")
-screenGui.Name = "PlainEvidenceGui"
-screenGui.ResetOnSpawn = false
-screenGui.Parent = playerGui
-
-local mainFrame = Instance.new("Frame")
-mainFrame.Size = UDim2.new(0, 230, 0, 260)
-mainFrame.Position = UDim2.new(0.5, -115, 0.5, -130)
-mainFrame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
-mainFrame.BorderSizePixel = 0
-mainFrame.Active = true
-mainFrame.Draggable = true
-mainFrame.Parent = screenGui
-
-local titleLabel = Instance.new("TextLabel")
-titleLabel.Size = UDim2.new(1, -30, 0, 26)
-titleLabel.Position = UDim2.new(0, 8, 0, 0)
-titleLabel.BackgroundTransparency = 1
-titleLabel.Text = "Evidence Auto [Part 1]"
-titleLabel.TextColor3 = Color3.new(1, 1, 1)
-titleLabel.Font = Enum.Font.GothamBold
-titleLabel.TextSize = 13
-titleLabel.TextXAlignment = Enum.TextXAlignment.Left
-titleLabel.Parent = mainFrame
-
-local closeButton = Instance.new("TextButton")
-closeButton.Size = UDim2.new(0, 22, 0, 22)
-closeButton.Position = UDim2.new(1, -25, 0, 2)
-closeButton.BackgroundColor3 = Color3.fromRGB(170, 45, 65)
-closeButton.Text = "X"
-closeButton.TextColor3 = Color3.new(1, 1, 1)
-closeButton.Font = Enum.Font.GothamBold
-closeButton.TextSize = 11
-closeButton.Parent = mainFrame
-
-local autoGather = savedConfig.autoGather
-local evidenceEsp = savedConfig.evidenceEsp
-local noclipEnabled = false
-local floatHoldActive = false
-local antiAfk = savedConfig.antiAfk
-
-local waitSpotPos = Vector3.new(7776, 49, 4066)
-local deliverPos = nil
-local manualDeliverOverride = false
-local playerDetectRadius = 35
-local farEvidenceTpThreshold = 250
-local underEvidenceOffset = -3.8
-local moveSpeed = 43
-local postDepositWait = 4
-local frontManHitboxSize = Vector3.new(100, 100, 100)
-local floatY = nil
-local savedCanCollide = {}
-local savedHitboxParts = {}
-local cachedBoatInstance = nil
-local cachedDepositPrompt = nil
-
-local function randomBetween(minValue, maxValue)
-	local scaledMin = math.floor(minValue * 100)
-	local scaledMax = math.floor(maxValue * 100)
-	return math.random(scaledMin, scaledMax) / 100
-end
-
-local function createButton(labelText, yPos)
-	local button = Instance.new("TextButton")
-	button.Size = UDim2.new(1, -16, 0, 26)
-	button.Position = UDim2.new(0, 8, 0, yPos)
-	button.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
-	button.Text = labelText
-	button.TextColor3 = Color3.new(1, 1, 1)
-	button.Font = Enum.Font.Gotham
-	button.TextSize = 11
-	button.Parent = mainFrame
-	return button
-end
-
-local gatherButton = createButton("Auto Gather: " .. (autoGather and "ON" or "OFF"), 30)
-local espButton = createButton("Evidence ESP: " .. (evidenceEsp and "ON" or "OFF"), 60)
-local tpNextButton = createButton("TP Closest Evidence", 90)
-local setDeliverButton = createButton("Set Deliver Pos", 120)
-local tpDeliverButton = createButton("TP Deliver Pos", 150)
-local afkButton = createButton("Anti-AFK: " .. (antiAfk and "ON" or "OFF"), 180)
-
-local function createLabel(text, yPos, color)
-	local label = Instance.new("TextLabel")
-	label.Size = UDim2.new(1, -16, 0, 18)
-	label.Position = UDim2.new(0, 8, 0, yPos)
-	label.BackgroundTransparency = 1
-	label.Text = text
-	label.TextColor3 = color
-	label.Font = Enum.Font.Gotham
-	label.TextSize = 10
-	label.TextXAlignment = Enum.TextXAlignment.Left
-	label.Parent = mainFrame
-	return label
-end
-
-local statusLabel = createLabel("UUIDs: 0 | Del: Bowrider", 212, Color3.fromRGB(190, 190, 200))
-local actionLabel = createLabel("State: Part 1 Ready", 232, Color3.fromRGB(120, 200, 255))
-
-local function setStateText(text)
-	actionLabel.Text = "State: " .. tostring(text)
-end
-
-local function setNoclipEnabled(enabled)
-	noclipEnabled = enabled == true
-	if not noclipEnabled then
-		for part, wasCollidable in pairs(savedCanCollide) do
-			if part and part.Parent then
-				pcall(function()
-					part.CanCollide = wasCollidable
-				end)
-			end
-		end
-		table.clear(savedCanCollide)
-	end
-end
-
-local function setFloatHoldEnabled(enabled)
-	floatHoldActive = enabled == true
-	local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-	if floatHoldActive and hrp then
-		floatY = hrp.Position.Y
-	else
-		floatY = nil
-	end
-end
-
-local stepConn = RunService.Stepped:Connect(function()
-	if not screenGui.Parent then
-		return
-	end
-
-	local character = player.Character
-	local hrp = character and character:FindFirstChild("HumanoidRootPart")
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if not character or not hrp then
-		return
-	end
-
-	if noclipEnabled then
-		for _, part in ipairs(character:GetDescendants()) do
-			if part:IsA("BasePart") and part.CanCollide then
-				if savedCanCollide[part] == nil then
-					savedCanCollide[part] = true
-				end
-				part.CanCollide = false
-			end
-		end
-	end
-
-	if not floatHoldActive or hrp.Anchored then
-		return
-	end
-
-	floatY = floatY or hrp.Position.Y
-	if humanoid and humanoid.MoveDirection.Magnitude < 0.05 then
-		local velocity = hrp.AssemblyLinearVelocity
-		if velocity.Y < 0 then
-			hrp.AssemblyLinearVelocity = Vector3.new(velocity.X * 0.4, 0, velocity.Z * 0.4)
-		end
-		if math.abs(hrp.Position.Y - floatY) > 0.3 then
-			hrp.CFrame = CFrame.new(hrp.Position.X, floatY, hrp.Position.Z) * hrp.CFrame.Rotation
-		end
-	else
-		floatY = hrp.Position.Y
-	end
-end)
-
-player.Idled:Connect(function()
-	if antiAfk then
-		pcall(function()
-			VirtualUser:CaptureController()
-			VirtualUser:ClickButton2(Vector2.zero)
-		end)
-	end
-end)
--- PART 2: Evidence Collection, Prompt Helper, Respawn Check & Front Man TP Spam
-
-local function getAliveHrp()
-	local character = player.Character
-	if not character or not character.Parent then
+function World.getAliveHrp()
+	local char = LocalPlayer.Character
+	if not char or not char.Parent then
 		return nil
 	end
-	local humanoid = character:FindFirstChildOfClass("Humanoid")
-	if humanoid and humanoid.Health <= 0 then
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health <= 0 then
 		return nil
 	end
-	local hrp = character:FindFirstChild("HumanoidRootPart")
-	if not hrp or not hrp.Parent then
-		return nil
-	end
-	return hrp
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	return (hrp and hrp.Parent) and hrp or nil
 end
 
-local function ensureAliveHrp(timeout)
-	local hrp = getAliveHrp()
+function World.ensureAliveHrp(timeout)
+	local hrp = World.getAliveHrp()
 	if hrp then
 		return hrp
 	end
-	local waitLimit = timeout or 10
-	local start = os.clock()
-	while (os.clock() - start) < waitLimit and screenGui.Parent do
-		hrp = getAliveHrp()
+	local limit = timeout or 10
+	local t0 = os.clock()
+	while (os.clock() - t0) < limit and State.screenGui and State.screenGui.Parent do
+		hrp = World.getAliveHrp()
 		if hrp then
 			return hrp
 		end
 		task.wait(0.2)
 	end
-	return getAliveHrp()
+	return World.getAliveHrp()
 end
 
-local function getBackpackCount()
+local function isEvidenceBackpackLabel(obj)
+	if not (obj:IsA("TextLabel") or obj:IsA("TextButton")) then
+		return false
+	end
+	local text = tostring(obj.Text or "")
+	local cur = string.match(text, "(%d+)%s*/%s*8")
+	if not cur then
+		return false
+	end
+	local lowerSelf = string.lower(text .. " " .. obj.Name)
+	if string.find(lowerSelf, "evidence", 1, true) or string.find(lowerSelf, "backpack", 1, true) then
+		return true
+	end
+	local parent = obj.Parent
+	if parent then
+		for _, sibling in ipairs(parent:GetChildren()) do
+			if sibling:IsA("TextLabel") then
+				local sibLower = string.lower(tostring(sibling.Text or "") .. " " .. sibling.Name)
+				if string.find(sibLower, "evidence", 1, true) or string.find(sibLower, "backpack", 1, true) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+function World.getBackpackCount()
+	local cached = State.cachedBackpackLabel
+	if cached and cached.Parent then
+		local cur = string.match(tostring(cached.Text or ""), "(%d+)%s*/%s*8")
+		if cur then
+			return tonumber(cur)
+		end
+	end
+	State.cachedBackpackLabel = nil
+
 	local count = nil
 	pcall(function()
-		for _, gui in ipairs(playerGui:GetChildren()) do
-			if gui ~= screenGui then
+		for _, gui in ipairs(PlayerGui:GetChildren()) do
+			if gui ~= State.screenGui then
 				for _, desc in ipairs(gui:GetDescendants()) do
-					if desc:IsA("TextLabel") or desc:IsA("TextButton") then
-						local current, max = string.match(tostring(desc.Text or ""), "(%d+)%s*/%s*8")
-						if current and max then
-							count = tonumber(current)
-							return
-						end
+					if isEvidenceBackpackLabel(desc) then
+						State.cachedBackpackLabel = desc
+						count = tonumber(string.match(tostring(desc.Text or ""), "(%d+)%s*/%s*8"))
+						return
 					end
 				end
 			end
@@ -387,34 +268,34 @@ local function getBackpackCount()
 	return count
 end
 
-local function isBackpackFull()
-	local count = getBackpackCount()
+function World.isBackpackFull()
+	local count = World.getBackpackCount()
 	return count ~= nil and count >= 8
 end
 
-local function getDetectiveFolder()
+function World.getDetectiveFolder()
 	local dataFolder = workspace:FindFirstChild("Data")
 	return dataFolder and dataFolder:FindFirstChild("Detective")
 end
 
-local function getEvidenceInstancesFolder()
-	local detectiveFolder = getDetectiveFolder()
-	local evidenceFolder = detectiveFolder and detectiveFolder:FindFirstChild("Evidence")
-	return evidenceFolder and evidenceFolder:FindFirstChild("Instances")
+function World.getInstancesFolder()
+	local det = World.getDetectiveFolder()
+	local ev = det and det:FindFirstChild("Evidence")
+	return ev and ev:FindFirstChild("Instances")
 end
 
-local function getEvidenceItems()
+function World.getEvidenceItems()
 	local items = {}
-	local instancesFolder = getEvidenceInstancesFolder()
-	if instancesFolder then
-		for _, child in ipairs(instancesFolder:GetChildren()) do
+	local inst = World.getInstancesFolder()
+	if inst then
+		for _, child in ipairs(inst:GetChildren()) do
 			table.insert(items, child)
 		end
 	end
 	return items
 end
 
-local function getInstancePosition(obj)
+function World.getInstancePosition(obj)
 	if not obj or not obj.Parent then
 		return nil
 	end
@@ -435,68 +316,39 @@ local function getInstancePosition(obj)
 			return pivot.Position
 		end
 	end
-
 	local part = obj:FindFirstChildWhichIsA("BasePart", true)
-	if part then
-		return part.Position
-	end
-
-	for _, desc in ipairs(obj:GetDescendants()) do
-		if desc:IsA("Model") then
-			local ok, pivot = pcall(function()
-				return desc:GetPivot()
-			end)
-			if ok and typeof(pivot) == "CFrame" then
-				return pivot.Position
-			end
-		end
-	end
-
-	return nil
+	return part and part.Position or nil
 end
 
-local function findClosestEvidenceItem(excludedSet)
-	local hrp = getAliveHrp()
-	local items = getEvidenceItems()
-	if #items == 0 then
-		return nil
-	end
-
+function World.findClosestEvidenceItem(excludedSet)
+	local hrp = World.getAliveHrp()
 	local origin = hrp and hrp.Position or nil
-	local closestItem = nil
-	local closestDist = math.huge
+	local closestItem, closestDist = nil, math.huge
 
-	for _, item in ipairs(items) do
+	for _, item in ipairs(World.getEvidenceItems()) do
 		if item and item.Parent and (not excludedSet or not excludedSet[item]) then
-			local pos = getInstancePosition(item)
+			local pos = World.getInstancePosition(item)
 			if pos then
-				if origin then
-					local dist = (pos - origin).Magnitude
-					if dist < closestDist then
-						closestDist = dist
-						closestItem = item
-					end
-				elseif not closestItem then
+				local dist = origin and (pos - origin).Magnitude or 0
+				if dist < closestDist then
+					closestDist = dist
 					closestItem = item
 				end
 			end
 		end
 	end
-
 	return closestItem
 end
 
-local function hasPlayerNearPosition(pos, radius)
+function World.hasPlayerNearPosition(pos, radius)
 	if typeof(pos) ~= "Vector3" then
 		return false
 	end
-	local maxDist = radius or playerDetectRadius
-
-	for _, otherPlayer in ipairs(Players:GetPlayers()) do
-		if otherPlayer ~= player then
-			local otherChar = otherPlayer.Character
-			local otherHrp = otherChar and otherChar:FindFirstChild("HumanoidRootPart")
-			local otherHum = otherChar and otherChar:FindFirstChildOfClass("Humanoid")
+	local maxDist = radius or Config.PlayerDetectRadius
+	for _, other in ipairs(Players:GetPlayers()) do
+		if other ~= LocalPlayer and other.Character then
+			local otherHrp = other.Character:FindFirstChild("HumanoidRootPart")
+			local otherHum = other.Character:FindFirstChildOfClass("Humanoid")
 			if otherHrp and (not otherHum or otherHum.Health > 0) then
 				if (otherHrp.Position - pos).Magnitude <= maxDist then
 					return true
@@ -504,383 +356,494 @@ local function hasPlayerNearPosition(pos, radius)
 			end
 		end
 	end
-
 	return false
 end
 
-local function findSpeedyBowrider()
-	if cachedBoatInstance and cachedBoatInstance.Parent then
-		return cachedBoatInstance
+function World.findSpeedyBowrider()
+	if State.cachedBoatInstance and State.cachedBoatInstance.Parent then
+		return State.cachedBoatInstance
 	end
-
-	local detectiveFolder = getDetectiveFolder()
-	local boatContainer = detectiveFolder and detectiveFolder:FindFirstChild("Boat")
-	if boatContainer then
-		local bowrider = boatContainer:FindFirstChild("Speedy Bowrider", true)
+	local det = World.getDetectiveFolder()
+	local boatFolder = det and det:FindFirstChild("Boat")
+	if boatFolder then
+		local bowrider = boatFolder:FindFirstChild("Speedy Bowrider", true) or boatFolder:GetChildren()[1]
 		if bowrider then
-			cachedBoatInstance = bowrider
+			State.cachedBoatInstance = bowrider
 			return bowrider
 		end
-		local firstChild = boatContainer:GetChildren()[1]
-		if firstChild then
-			cachedBoatInstance = firstChild
-			return firstChild
-		end
 	end
-
-	if detectiveFolder then
-		local fallback = detectiveFolder:FindFirstChild("Speedy Bowrider", true)
+	if det then
+		local fallback = det:FindFirstChild("Speedy Bowrider", true)
 		if fallback then
-			cachedBoatInstance = fallback
+			State.cachedBoatInstance = fallback
 			return fallback
 		end
 	end
-
 	return nil
 end
 
-local function findBoatDepositPrompt(boat)
-	if cachedDepositPrompt and cachedDepositPrompt.Parent then
-		return cachedDepositPrompt
+function World.findBoatDepositPrompt(boat)
+	if State.cachedDepositPrompt and State.cachedDepositPrompt.Parent then
+		return State.cachedDepositPrompt
 	end
 	if not boat then
 		return nil
 	end
-
-	local fallbackPrompt = nil
 	for _, desc in ipairs(boat:GetDescendants()) do
 		if desc:IsA("ProximityPrompt") then
-			local text = string.lower(table.concat({
-				tostring(desc.Name or ""),
-				tostring(desc.ActionText or ""),
-				tostring(desc.ObjectText or ""),
-				tostring(desc.Parent and desc.Parent.Name or "")
-			}, " "))
-			if string.find(text, "deposit", 1, true) or string.find(text, "evidence", 1, true) then
-				cachedDepositPrompt = desc
-				return desc
-			elseif not fallbackPrompt then
-				fallbackPrompt = desc
+			local parent = desc.Parent
+			if not (parent and (parent:IsA("Seat") or parent:IsA("VehicleSeat"))) then
+				local combined = string.lower(table.concat({
+					desc.Name,
+					desc.ActionText,
+					desc.ObjectText,
+					parent and parent.Name or ""
+				}, " "))
+				local isDeposit = string.find(combined, "deposit", 1, true) or string.find(combined, "evidence", 1, true)
+				local isSeat = string.find(combined, "passenger", 1, true)
+					or string.find(combined, "seat", 1, true)
+					or string.find(combined, "drive", 1, true)
+				if isDeposit and not isSeat then
+					State.cachedDepositPrompt = desc
+					return desc
+				end
 			end
 		end
 	end
-
-	cachedDepositPrompt = fallbackPrompt
-	return fallbackPrompt
+	return nil
 end
 
-local function getBowriderDeliverPos()
-	if manualDeliverOverride and typeof(deliverPos) == "Vector3" then
-		return deliverPos
+function World.getBowriderDeliverPos()
+	if State.manualDeliverOverride and typeof(State.deliverPos) == "Vector3" then
+		return State.deliverPos
 	end
-
-	local boat = findSpeedyBowrider()
+	local boat = World.findSpeedyBowrider()
 	if boat then
-		local prompt = findBoatDepositPrompt(boat)
-		local promptPos = prompt and (getInstancePosition(prompt.Parent) or getInstancePosition(prompt))
+		local prompt = World.findBoatDepositPrompt(boat)
+		local promptPos = prompt and (World.getInstancePosition(prompt.Parent) or World.getInstancePosition(prompt))
 		if promptPos then
-			deliverPos = promptPos
+			State.deliverPos = promptPos
 			return promptPos
 		end
-
-		local boatPos = getInstancePosition(boat)
+		local boatPos = World.getInstancePosition(boat)
 		if boatPos then
-			deliverPos = boatPos
+			State.deliverPos = boatPos
 			return boatPos
 		end
 	end
-
-	return deliverPos
+	return State.deliverPos
 end
+-- ============================================================================
+-- PART 3: Movement & Noclip Controller
+-- ============================================================================
 
-local function holdPosition(position)
-	if typeof(position) ~= "Vector3" then
+local Movement = {}
+
+function Movement.cacheCharacterParts(character)
+	State.clearCharConnections()
+	table.clear(State.cachedBodyParts)
+	table.clear(State.savedCanCollide)
+	if not character then
 		return
 	end
-	pcall(function()
-		local character = player.Character
-		local hrp = character and character:FindFirstChild("HumanoidRootPart")
-		if not character or not hrp then
-			return
+	local function addPart(obj)
+		if obj:IsA("BasePart") and not obj:FindFirstAncestorOfClass("Tool") then
+			table.insert(State.cachedBodyParts, obj)
 		end
+	end
+	for _, desc in ipairs(character:GetDescendants()) do
+		addPart(desc)
+	end
+	table.insert(State.charConnections, character.DescendantAdded:Connect(addPart))
+end
+
+function Movement.setNoclip(enabled)
+	State.noclipEnabled = enabled == true
+	if not State.noclipEnabled then
+		for part, orig in pairs(State.savedCanCollide) do
+			if part and part.Parent then
+				pcall(function()
+					part.CanCollide = orig
+				end)
+			end
+		end
+		table.clear(State.savedCanCollide)
+	end
+end
+
+function Movement.setFloatHold(enabled)
+	State.floatHoldActive = enabled == true
+	if State.floatHoldActive then
+		local hrp = World.getAliveHrp()
+		State.floatY = hrp and hrp.Position.Y or nil
+	else
+		State.floatY = nil
+		State.lockedPos = nil
+	end
+end
+
+function Movement.ensureNotSeated()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum and hum.SeatPart ~= nil then
+		pcall(function()
+			hum.Sit = false
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		end)
+		task.wait(0.15)
+	end
+end
+
+function Movement.holdPosition(pos)
+	if typeof(pos) ~= "Vector3" then
+		return
+	end
+	State.lockedPos = pos
+	if State.floatHoldActive then
+		State.floatY = pos.Y
+	end
+	local hrp = World.getAliveHrp()
+	if hrp then
 		hrp.Anchored = false
 		hrp.AssemblyLinearVelocity = Vector3.zero
 		hrp.AssemblyAngularVelocity = Vector3.zero
-		hrp.CFrame = CFrame.new(position) * hrp.CFrame.Rotation
-		if floatHoldActive then
-			floatY = position.Y
-		end
-	end)
+		hrp.CFrame = CFrame.new(pos) * hrp.CFrame.Rotation
+	end
 end
 
-local function instantSnapTo(targetPos)
+function Movement.instantSnapTo(pos, lookAtPos)
+	if typeof(pos) ~= "Vector3" then
+		return false
+	end
+	Movement.ensureNotSeated()
+	local char = LocalPlayer.Character
+	local hrp = World.getAliveHrp()
+	if not char or not hrp then
+		return false
+	end
+	State.lockedPos = pos
+	if State.floatHoldActive then
+		State.floatY = pos.Y
+	end
+	local cf = typeof(lookAtPos) == "Vector3" and CFrame.lookAt(pos, lookAtPos) or CFrame.new(pos)
+	hrp.Anchored = false
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	char:PivotTo(cf)
+	hrp.CFrame = cf
+	return true
+end
+
+function Movement.slowGlideTo(targetPos, allowManual)
 	if typeof(targetPos) ~= "Vector3" then
 		return false
 	end
-	local ok = false
-	pcall(function()
-		local character = player.Character
-		local hrp = character and character:FindFirstChild("HumanoidRootPart")
-		if not character or not hrp then
-			return
-		end
-		hrp.Anchored = false
-		hrp.AssemblyLinearVelocity = Vector3.zero
-		hrp.AssemblyAngularVelocity = Vector3.zero
-		character:PivotTo(CFrame.new(targetPos))
-		hrp.CFrame = CFrame.new(targetPos)
-		if floatHoldActive then
-			floatY = targetPos.Y
-		end
-		ok = true
-	end)
-	return ok
-end
-
-local function slowGlideTo(targetPos, stopIfManual)
-	if typeof(targetPos) ~= "Vector3" then
-		return false
-	end
-
-	local hrp = ensureAliveHrp(8)
+	Movement.ensureNotSeated()
+	local hrp = World.ensureAliveHrp(8)
 	if not hrp then
 		return false
 	end
-
-	local dist = (targetPos - hrp.Position).Magnitude
-	if dist <= 3 then
-		holdPosition(targetPos)
+	if (targetPos - hrp.Position).Magnitude <= 3 then
+		Movement.holdPosition(targetPos)
 		return true
 	end
 
-	local wasFloatHold = floatHoldActive
-	local wasNoclip = noclipEnabled
-	setFloatHoldEnabled(true)
-	setNoclipEnabled(true)
+	local prevNoclip = State.noclipEnabled
+	local prevFloat = State.floatHoldActive
+	Movement.setNoclip(true)
+	Movement.setFloatHold(true)
+	State.lockedPos = nil
+	State.isGliding = true
 
 	local reached = false
-	local moveStart = os.clock()
-	local maxTime = math.max((dist / moveSpeed) + 8, 10)
+	local startTime = os.clock()
+	local maxTime = math.max(((targetPos - hrp.Position).Magnitude / Config.MoveSpeed) + 12, 14)
 
-	while screenGui.Parent and (os.clock() - moveStart) < maxTime do
-		if not stopIfManual and not autoGather then
+	while State.screenGui and State.screenGui.Parent and (os.clock() - startTime) < maxTime do
+		if not allowManual and not State.autoGather then
 			break
 		end
-
-		hrp = getAliveHrp()
+		hrp = World.getAliveHrp() or World.ensureAliveHrp(5)
 		if not hrp then
-			hrp = ensureAliveHrp(5)
-			if not hrp then
-				break
-			end
+			break
 		end
 
 		local dt = RunService.Heartbeat:Wait()
 		local offset = targetPos - hrp.Position
 		local remaining = offset.Magnitude
 		if remaining <= 2.5 then
-			holdPosition(targetPos)
+			Movement.holdPosition(targetPos)
 			reached = true
 			break
 		end
 
-		local currentSpeed = moveSpeed * randomBetween(0.92, 1.06)
-		local stepDist = math.min(remaining, currentSpeed * math.clamp(dt, 0.005, 0.06))
-		local nextPos = hrp.Position + offset.Unit * stepDist
+		local speed = Config.MoveSpeed * randomBetween(0.92, 1.06)
+		local step = math.min(remaining, speed * math.clamp(dt, 0.005, 0.06))
+		local nextPos = hrp.Position + offset.Unit * step
 		hrp.AssemblyLinearVelocity = Vector3.zero
 		hrp.AssemblyAngularVelocity = Vector3.zero
 		hrp.CFrame = CFrame.new(nextPos, Vector3.new(targetPos.X, nextPos.Y, targetPos.Z))
-		floatY = nextPos.Y
+		State.floatY = nextPos.Y
 	end
 
-	if not wasNoclip and not autoGather then
-		setNoclipEnabled(false)
+	State.isGliding = false
+	if not prevNoclip and not State.autoGather then
+		Movement.setNoclip(false)
 	end
-	if not wasFloatHold and not autoGather then
-		setFloatHoldEnabled(false)
+	if not prevFloat and not State.autoGather then
+		Movement.setFloatHold(false)
 	end
-
 	return reached
 end
 
-local function isFrontManTeam(targetPlayer)
-	if not targetPlayer or targetPlayer == player then
-		return false
+function Movement.bindSimulation()
+	local preSim = RunService.PreSimulation or RunService.Stepped
+	State.track(preSim:Connect(function()
+		if not State.screenGui or not State.screenGui.Parent then
+			return
+		end
+		local char = LocalPlayer.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if not char or not hrp then
+			return
+		end
+
+		if State.noclipEnabled then
+			for _, part in ipairs(State.cachedBodyParts) do
+				if part and part.Parent and part.CanCollide then
+					if State.savedCanCollide[part] == nil then
+						State.savedCanCollide[part] = true
+					end
+					part.CanCollide = false
+				end
+			end
+		end
+
+		if not State.floatHoldActive or State.isGliding or hrp.Anchored then
+			return
+		end
+
+		if typeof(State.lockedPos) == "Vector3" then
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			if (hrp.Position - State.lockedPos).Magnitude > 0.2 then
+				hrp.CFrame = CFrame.new(State.lockedPos) * hrp.CFrame.Rotation
+			end
+			return
+		end
+
+		State.floatY = State.floatY or hrp.Position.Y
+		if hum and hum.MoveDirection.Magnitude < 0.05 then
+			local vel = hrp.AssemblyLinearVelocity
+			if vel.Y < 0 then
+				hrp.AssemblyLinearVelocity = Vector3.new(vel.X * 0.4, 0, vel.Z * 0.4)
+			end
+			if math.abs(hrp.Position.Y - State.floatY) > 0.25 then
+				hrp.CFrame = CFrame.new(hrp.Position.X, State.floatY, hrp.Position.Z) * hrp.CFrame.Rotation
+			end
+		else
+			State.floatY = hrp.Position.Y
+		end
+	end))
+end
+-- ============================================================================
+-- PART 4: Single-Tool Nearest-Player Mode & Hitbox Controller
+-- ============================================================================
+
+local SingleToolMode = {}
+
+function SingleToolMode.getPlayerTools()
+	local tools = {}
+	local bp = LocalPlayer:FindFirstChild("Backpack")
+	local char = LocalPlayer.Character
+	for _, container in ipairs({ bp, char }) do
+		if container then
+			for _, child in ipairs(container:GetChildren()) do
+				if child:IsA("Tool") then
+					table.insert(tools, child)
+				end
+			end
+		end
 	end
-	local team = targetPlayer.Team
-	if not team then
-		return false
-	end
-	local teamName = string.lower(tostring(team.Name or ""))
-	return teamName == "front man" or teamName == "frontman" or string.find(teamName, "front", 1, true) ~= nil
+	return tools
 end
 
-local function restoreFrontManHitboxes()
-	for part, orig in pairs(savedHitboxParts) do
+local function shouldExpandOtherPlayerHitboxes()
+	return State.screenGui ~= nil
+		and State.screenGui.Parent ~= nil
+		and (State.autoGather or State.showHitboxes or #SingleToolMode.getPlayerTools() == 1)
+end
+
+local function applyHitboxVisuals(part, orig)
+	if State.showHitboxes then
+		part.Transparency = Config.VisibleHitboxTransparency
+		part.Color = Color3.fromRGB(255, 65, 65)
+		part.Material = Enum.Material.Neon
+	else
+		part.Transparency = orig.transparency
+		part.Color = orig.color
+		part.Material = orig.material
+	end
+end
+
+function SingleToolMode.restoreHitboxes()
+	for part, orig in pairs(State.savedHitboxParts) do
 		if part and part.Parent then
 			pcall(function()
 				part.Size = orig.size
 				part.CanCollide = orig.canCollide
 				part.Massless = orig.massless
+				part.Transparency = orig.transparency
+				part.Color = orig.color
+				part.Material = orig.material
 			end)
 		end
 	end
-	table.clear(savedHitboxParts)
+	table.clear(State.savedHitboxParts)
 end
 
-local function updateFrontManHitboxes()
-	if not autoGather or not screenGui.Parent then
-		restoreFrontManHitboxes()
+function SingleToolMode.updateHitboxes()
+	if not shouldExpandOtherPlayerHitboxes() then
+		SingleToolMode.restoreHitboxes()
 		return
 	end
 
-	local activeParts = {}
-	for _, otherPlayer in ipairs(Players:GetPlayers()) do
-		if isFrontManTeam(otherPlayer) and otherPlayer.Character then
-			local hrp = otherPlayer.Character:FindFirstChild("HumanoidRootPart")
-			if hrp and hrp:IsA("BasePart") then
-				activeParts[hrp] = true
-				if not savedHitboxParts[hrp] then
-					savedHitboxParts[hrp] = {
+	local active = {}
+	for _, other in ipairs(Players:GetPlayers()) do
+		if other ~= LocalPlayer and other.Character then
+			local hrp = other.Character:FindFirstChild("HumanoidRootPart")
+			local hum = other.Character:FindFirstChildOfClass("Humanoid")
+			if hrp and hrp:IsA("BasePart") and (not hum or hum.Health > 0) then
+				active[hrp] = true
+				if not State.savedHitboxParts[hrp] then
+					State.savedHitboxParts[hrp] = {
 						size = hrp.Size,
 						canCollide = hrp.CanCollide,
-						massless = hrp.Massless
+						massless = hrp.Massless,
+						transparency = hrp.Transparency,
+						color = hrp.Color,
+						material = hrp.Material
 					}
 				end
 				pcall(function()
-					hrp.Size = frontManHitboxSize
+					hrp.Size = Config.TargetHitboxSize
 					hrp.CanCollide = false
 					hrp.Massless = true
+					applyHitboxVisuals(hrp, State.savedHitboxParts[hrp])
 				end)
 			end
 		end
 	end
 
-	for part, orig in pairs(savedHitboxParts) do
-		if not activeParts[part] then
+	for part, orig in pairs(State.savedHitboxParts) do
+		if not active[part] then
 			if part and part.Parent then
 				pcall(function()
 					part.Size = orig.size
 					part.CanCollide = orig.canCollide
 					part.Massless = orig.massless
+					part.Transparency = orig.transparency
+					part.Color = orig.color
+					part.Material = orig.material
 				end)
 			end
-			savedHitboxParts[part] = nil
+			State.savedHitboxParts[part] = nil
 		end
 	end
 end
 
-local function getPlayerTools()
-	local tools = {}
-	local backpack = player:FindFirstChild("Backpack")
-	local character = player.Character
+function SingleToolMode.findNearestPlayer(fromPos)
+	local nearestPlayer, nearestHrp, nearestDist = nil, nil, math.huge
+	local origin = fromPos
+	if not origin then
+		local myHrp = World.getAliveHrp()
+		origin = myHrp and myHrp.Position or nil
+	end
+	if not origin then
+		return nil, nil
+	end
 
-	if backpack then
-		for _, child in ipairs(backpack:GetChildren()) do
-			if child:IsA("Tool") then
-				table.insert(tools, child)
+	for _, other in ipairs(Players:GetPlayers()) do
+		if other ~= LocalPlayer and other.Character then
+			local hrp = other.Character:FindFirstChild("HumanoidRootPart")
+			local hum = other.Character:FindFirstChildOfClass("Humanoid")
+			if hrp and (not hum or hum.Health > 0) then
+				local dist = (hrp.Position - origin).Magnitude
+				if dist < nearestDist then
+					nearestDist = dist
+					nearestPlayer = other
+					nearestHrp = hrp
+				end
 			end
 		end
 	end
-
-	if character then
-		for _, child in ipairs(character:GetChildren()) do
-			if child:IsA("Tool") then
-				table.insert(tools, child)
-			end
-		end
-	end
-
-	return tools
+	return nearestPlayer, nearestHrp
 end
 
-local function findFrontManTarget()
-	for _, otherPlayer in ipairs(Players:GetPlayers()) do
-		if isFrontManTeam(otherPlayer) then
-			local otherChar = otherPlayer.Character
-			local otherHrp = otherChar and otherChar:FindFirstChild("HumanoidRootPart")
-			local otherHum = otherChar and otherChar:FindFirstChildOfClass("Humanoid")
-			if otherHrp and (not otherHum or otherHum.Health > 0) then
-				return otherPlayer, otherHrp
-			end
-		end
-	end
-	return nil, nil
-end
-
-local function equipSingleTool(tool)
-	if not tool or not tool:IsA("Tool") or not tool.Parent then
-		return
-	end
-	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if humanoid and tool.Parent ~= character then
-		pcall(function()
-			humanoid:EquipTool(tool)
-		end)
-	end
-end
-
-local function spamClickTool()
-	if VirtualInputManager then
-		pcall(function()
-			VirtualInputManager:SendMouseButtonEvent(500, 500, 0, true, game, 1)
-			task.wait(0.04)
-			VirtualInputManager:SendMouseButtonEvent(500, 500, 0, false, game, 1)
-		end)
-	elseif VirtualUser then
-		pcall(function()
-			VirtualUser:ClickButton1(Vector2.new(500, 500))
-		end)
-	end
-end
-
-local function handleSingleToolFrontManSpam()
-	local tools = getPlayerTools()
-	if #tools ~= 1 then
+function SingleToolMode.runLoop(setStatus)
+	if #SingleToolMode.getPlayerTools() ~= 1 then
 		return false
 	end
+	Movement.setNoclip(true)
+	Movement.setFloatHold(true)
 
-	local singleTool = tools[1]
-	setNoclipEnabled(true)
-	setFloatHoldEnabled(true)
-
-	while autoGather and screenGui.Parent do
-		updateFrontManHitboxes()
-		local currentTools = getPlayerTools()
-		if #currentTools ~= 1 then
+	while State.screenGui and State.screenGui.Parent do
+		SingleToolMode.updateHitboxes()
+		local tools = SingleToolMode.getPlayerTools()
+		if #tools ~= 1 then
 			break
 		end
-		singleTool = currentTools[1]
-
-		local hrp = ensureAliveHrp(6)
-		if not hrp then
+		local singleTool = tools[1]
+		local myHrp = World.ensureAliveHrp(6)
+		if not myHrp then
 			break
 		end
 
-		local targetPlayer, targetHrp = findFrontManTarget()
+		local targetPlayer, targetHrp = SingleToolMode.findNearestPlayer(myHrp.Position)
 		if not targetPlayer or not targetHrp then
-			setStateText("Single tool: waiting Front Man...")
+			setStatus("1 tool: waiting for nearest player...")
 			task.wait(0.35)
 		else
-			local underTargetPos = targetHrp.Position + Vector3.new(0, underEvidenceOffset, 0)
-			instantSnapTo(underTargetPos)
-			equipSingleTool(singleTool)
-			setStateText("TP spam " .. singleTool.Name .. " under " .. targetPlayer.Name)
-			spamClickTool()
+			local underPos = targetHrp.Position + Vector3.new(0, Config.UnderOffset, 0)
+			Movement.instantSnapTo(underPos, targetHrp.Position)
+			local char = LocalPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if hum and singleTool.Parent ~= char then
+				pcall(function()
+					hum:EquipTool(singleTool)
+				end)
+			end
+			setStatus("1 tool: under " .. targetPlayer.Name .. " (spamming)")
+			if VirtualInputManager then
+				pcall(function()
+					VirtualInputManager:SendMouseButtonEvent(500, 500, 0, true, game, 1)
+					task.wait(0.05)
+					VirtualInputManager:SendMouseButtonEvent(500, 500, 0, false, game, 1)
+				end)
+			elseif VirtualUser then
+				pcall(function()
+					VirtualUser:ClickButton1(Vector2.new(500, 500))
+				end)
+			end
 			task.wait(0.12)
 		end
 	end
 
+	State.lockedPos = nil
 	return true
 end
+-- ============================================================================
+-- PART 5: Evidence Collection & Deposit Interactions
+-- ============================================================================
 
-local function clearEsp()
-	local instancesFolder = getEvidenceInstancesFolder()
-	if not instancesFolder then
+local Interactions = {}
+
+function Interactions.clearEsp()
+	local inst = World.getInstancesFolder()
+	if not inst then
 		return
 	end
-	for _, desc in ipairs(instancesFolder:GetDescendants()) do
+	for _, desc in ipairs(inst:GetDescendants()) do
 		if desc.Name == "EvdEspBox" then
 			pcall(function()
 				desc:Destroy()
@@ -889,97 +852,52 @@ local function clearEsp()
 	end
 end
 
-local function refreshStatusAndEsp()
-	local pos = getBowriderDeliverPos()
-	local items = getEvidenceItems()
-	local deliverText = pos and string.format("%d,%d,%d", pos.X, pos.Y, pos.Z) or "Bowrider"
-	local bagCount = getBackpackCount()
-	local bagSuffix = bagCount and (" | Bag: " .. bagCount .. "/8") or ""
-	statusLabel.Text = "UUIDs: " .. #items .. " | Del: " .. deliverText .. bagSuffix
-
-	if not evidenceEsp then
-		clearEsp()
-		return
-	end
-
-	for _, item in ipairs(items) do
-		local target = item:IsA("Model") and item
-			or item:FindFirstChildWhichIsA("BasePart", true)
-			or (item:IsA("BasePart") and item or nil)
-
-		if target and not target:FindFirstChild("EvdEspBox") then
-			local highlight = Instance.new("Highlight")
-			highlight.Name = "EvdEspBox"
-			highlight.FillColor = Color3.fromRGB(0, 170, 255)
-			highlight.OutlineColor = Color3.new(1, 1, 1)
-			highlight.Parent = target
-		end
-	end
-end
-
-local function findCollectPrompt(container, nearPos)
-	local bestPrompt = nil
-	local bestDist = math.huge
-
-	local function scanForPrompt(root, maxRadius)
+function Interactions.findCollectPrompt(item, nearPos)
+	local bestPrompt, bestDist = nil, math.huge
+	local function scan(root, maxRadius)
 		if not root then
 			return
 		end
 		for _, desc in ipairs(root:GetDescendants()) do
 			if desc:IsA("ProximityPrompt") and desc.Enabled then
-				local pPos = getInstancePosition(desc.Parent) or getInstancePosition(desc)
-				if nearPos and pPos then
-					local d = (pPos - nearPos).Magnitude
-					if (not maxRadius or d <= maxRadius) and d < bestDist then
-						bestDist = d
-						bestPrompt = desc
-					end
-				elseif not bestPrompt then
+				local pPos = World.getInstancePosition(desc.Parent) or World.getInstancePosition(desc)
+				local dist = (nearPos and pPos) and (pPos - nearPos).Magnitude or 0
+				if (not maxRadius or dist <= maxRadius) and dist < bestDist then
+					bestDist = dist
 					bestPrompt = desc
 				end
 			end
 		end
 	end
 
-	scanForPrompt(container, nil)
+	scan(item, nil)
 	if bestPrompt then
 		return bestPrompt
 	end
-
-	local detectiveFolder = getDetectiveFolder()
-	scanForPrompt(detectiveFolder and detectiveFolder:FindFirstChild("CatchPart"), nil)
+	local det = World.getDetectiveFolder()
+	scan(det and det:FindFirstChild("CatchPart"), 12)
 	if bestPrompt then
 		return bestPrompt
 	end
-
-	local instancesFolder = getEvidenceInstancesFolder()
-	scanForPrompt(instancesFolder, 25)
-	if bestPrompt then
-		return bestPrompt
-	end
-
-	if nearPos then
-		scanForPrompt(workspace, 22)
-	end
+	scan(World.getInstancesFolder(), 12)
 	return bestPrompt
 end
 
-local function firePromptHelper(prompt)
-	if type(fireproximityprompt) == "function" then
-		pcall(function()
-			fireproximityprompt(prompt)
-		end)
-	end
-end
-
-local function holdPromptLegit(prompt, standPos)
+function Interactions.holdPromptClean(prompt, standPos, useFallbackFire)
 	if not prompt or not prompt:IsA("ProximityPrompt") or not prompt.Enabled then
 		return false
 	end
 
 	local baseHold = tonumber(prompt.HoldDuration) or 0
-	local realHold = math.clamp(baseHold, 0.35, 3.0) + randomBetween(0.2, 0.45)
+	local holdDuration = math.clamp(baseHold, 0.35, 3.0) + randomBetween(0.15, 0.3)
 	local keyCode = typeof(prompt.KeyboardKeyCode) == "EnumItem" and prompt.KeyboardKeyCode or Enum.KeyCode.E
+
+	Movement.holdPosition(standPos)
+
+	if useFallbackFire and type(fireproximityprompt) == "function" then
+		pcall(fireproximityprompt, prompt)
+		return true
+	end
 
 	pcall(function()
 		prompt:InputHoldBegin()
@@ -990,23 +908,13 @@ local function holdPromptLegit(prompt, standPos)
 		end)
 	end
 
-	local holdStart = os.clock()
-	local firedFallback = false
-	while (os.clock() - holdStart) < realHold do
-		if not screenGui.Parent or not prompt.Parent or not prompt.Enabled then
+	local startTime = os.clock()
+	while (os.clock() - startTime) < holdDuration do
+		if not State.screenGui or not State.screenGui.Parent or not prompt.Parent or not prompt.Enabled then
 			break
 		end
-		if typeof(standPos) == "Vector3" then
-			holdPosition(standPos)
-		end
-		if not firedFallback and (os.clock() - holdStart) >= math.max(baseHold * 0.6, 0.25) then
-			firedFallback = true
-			firePromptHelper(prompt)
-		end
-		task.wait(0.12)
+		task.wait(0.1)
 	end
-
-	firePromptHelper(prompt)
 
 	pcall(function()
 		prompt:InputHoldEnd()
@@ -1016,87 +924,62 @@ local function holdPromptLegit(prompt, standPos)
 			VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
 		end)
 	end
-
 	return true
 end
 
-local function getUnderStandPos(itemPos, yOffset)
-	return itemPos + Vector3.new(0, yOffset or underEvidenceOffset, 0)
-end
-
-local function keepUnderItemIfDrifted(item, fallbackPos, yOffset)
-	local targetPos = (item and item.Parent and getInstancePosition(item)) or fallbackPos
-	if not targetPos then
-		return nil
-	end
-	local standPos = getUnderStandPos(targetPos, yOffset)
-	local hrp = getAliveHrp()
-	if not hrp then
-		hrp = ensureAliveHrp(6)
-	end
-	if hrp and (hrp.Position - standPos).Magnitude > 3.5 then
-		instantSnapTo(standPos)
-	else
-		holdPosition(standPos)
-	end
-	return standPos
-end
-
-local function attemptCollectOnce(item, pos, yOffset)
-	local startingBag = getBackpackCount()
-	local prompt = findCollectPrompt(item, pos)
-	local anchorPos = pos
+function Interactions.attemptCollect(item, pos, yOffset, useFallbackFire, setStatus)
+	local startingBag = World.getBackpackCount()
+	local prompt = Interactions.findCollectPrompt(item, pos)
+	local anchor = pos
 	if prompt then
-		local pPos = getInstancePosition(prompt.Parent) or getInstancePosition(prompt)
+		local pPos = World.getInstancePosition(prompt.Parent) or World.getInstancePosition(prompt)
 		if pPos then
-			anchorPos = pPos
+			anchor = pPos
 		end
 	end
 
-	local currentStand = keepUnderItemIfDrifted(item, anchorPos, yOffset) or getUnderStandPos(anchorPos, yOffset)
+	local standPos = anchor + Vector3.new(0, yOffset, 0)
+	Movement.instantSnapTo(standPos)
 
 	if prompt then
-		setStateText("Collecting evidence...")
-		holdPromptLegit(prompt, currentStand)
-	else
-		setStateText("Pressing E...")
-		if VirtualInputManager then
-			pcall(function()
-				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-				task.wait(randomBetween(0.7, 1.0))
-				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-			end)
-		end
+		setStatus("Collecting evidence...")
+		Interactions.holdPromptClean(prompt, standPos, useFallbackFire)
+	elseif VirtualInputManager then
+		setStatus("Pressing E...")
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+			task.wait(randomBetween(0.6, 0.9))
+			VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+		end)
 	end
 
 	task.wait(0.45)
-	local currentBag = getBackpackCount()
-	local gainedItem = (startingBag ~= nil and currentBag ~= nil and currentBag > startingBag)
-		or (not item or not item.Parent)
-
-	return gainedItem
+	local currentBag = World.getBackpackCount()
+	if startingBag ~= nil and currentBag ~= nil then
+		return currentBag > startingBag
+	end
+	return (not item or not item.Parent)
 end
 
-local function collectItemLegit(item, singleOnly, useInstantTp)
-	local hrp = ensureAliveHrp(8)
-	local pos = getInstancePosition(item)
+function Interactions.collectItem(item, singleOnly, forceTp, setStatus)
+	local hrp = World.ensureAliveHrp(8)
+	local pos = World.getInstancePosition(item)
 	if not hrp or not pos then
-		setStateText("No pos on " .. tostring(item and item.Name))
+		setStatus("No pos on target")
 		return false, false
 	end
 
-	local startingBag = getBackpackCount()
-	local standPos = getUnderStandPos(pos, underEvidenceOffset)
-	local distToTarget = (standPos - hrp.Position).Magnitude
-	local shouldTp = useInstantTp == true or distToTarget >= farEvidenceTpThreshold
-	local arrived = false
+	local startingBag = World.getBackpackCount()
+	local standPos = pos + Vector3.new(0, Config.UnderOffset, 0)
+	local dist = (standPos - hrp.Position).Magnitude
+	local arrived
 
-	if shouldTp then
-		setStateText(string.format("TP (%d) under %s", math.floor(distToTarget), string.sub(tostring(item.Name), 1, 8)))
-		arrived = instantSnapTo(standPos)
+	if forceTp or dist >= Config.FarTpThreshold then
+		setStatus(string.format("TP (%d) under %s", math.floor(dist), string.sub(item.Name, 1, 8)))
+		arrived = Movement.instantSnapTo(standPos)
 	else
-		setStateText("Gliding under " .. string.sub(tostring(item.Name), 1, 8))
-		arrived = slowGlideTo(standPos, singleOnly)
+		setStatus("Gliding under " .. string.sub(item.Name, 1, 8))
+		arrived = Movement.slowGlideTo(standPos, singleOnly)
 	end
 
 	if not arrived then
@@ -1105,316 +988,431 @@ local function collectItemLegit(item, singleOnly, useInstantTp)
 
 	if singleOnly then
 		task.wait(randomBetween(0.35, 0.6))
-		attemptCollectOnce(item, pos, underEvidenceOffset)
+		Interactions.attemptCollect(item, pos, Config.UnderOffset, false, setStatus)
+		State.lockedPos = nil
 		return true, false
 	end
 
-	if hasPlayerNearPosition(pos, playerDetectRadius) then
-		local skipWaitStart = os.clock()
-		while (os.clock() - skipWaitStart) < 1.2 do
-			if not autoGather or not screenGui.Parent or isBackpackFull() or #getPlayerTools() == 1 then
+	if World.hasPlayerNearPosition(pos, Config.PlayerDetectRadius) then
+		local skipWait = randomBetween(1.2, 1.4)
+		local skipStart = os.clock()
+		while (os.clock() - skipStart) < skipWait do
+			if not State.autoGather or not State.screenGui.Parent or World.isBackpackFull() or #SingleToolMode.getPlayerTools() == 1 then
 				break
 			end
-			keepUnderItemIfDrifted(item, pos, underEvidenceOffset)
-			setStateText(string.format("Player near! Skipping in %.1fs", 1.2 - (os.clock() - skipWaitStart)))
+			setStatus(string.format("Player near! Skipping in %.1fs", skipWait - (os.clock() - skipStart)))
 			task.wait(0.15)
 		end
-
-		local checkPos = (item and item.Parent and getInstancePosition(item)) or pos
-		if hasPlayerNearPosition(checkPos, playerDetectRadius) then
+		local checkPos = World.getInstancePosition(item) or pos
+		if World.hasPlayerNearPosition(checkPos, Config.PlayerDetectRadius) then
+			State.lockedPos = nil
 			return false, true
 		end
 	end
 
-	local settleDelay = randomBetween(0.6, 1.0)
-	local settleStart = os.clock()
-	while (os.clock() - settleStart) < settleDelay do
-		if not autoGather or not screenGui.Parent or isBackpackFull() or #getPlayerTools() == 1 then
-			return false, false
-		end
-		keepUnderItemIfDrifted(item, pos, underEvidenceOffset)
-		setStateText(string.format("Under item... (%.1fs)", settleDelay - (os.clock() - settleStart)))
-		task.wait(0.15)
-	end
+	local settleDelay = randomBetween(0.8, 1.2)
+	setStatus(string.format("Settling... (%.1fs)", settleDelay))
+	task.wait(settleDelay)
 
-	if #getPlayerTools() == 1 then
+	if not State.autoGather or World.isBackpackFull() or #SingleToolMode.getPlayerTools() == 1 then
+		State.lockedPos = nil
 		return false, false
 	end
 
-	local gainedItem = attemptCollectOnce(item, pos, underEvidenceOffset)
-	if not gainedItem and item and item.Parent and autoGather and not isBackpackFull() and #getPlayerTools() ~= 1 then
-		local retryPos = getInstancePosition(item) or pos
-		gainedItem = attemptCollectOnce(item, retryPos, -1.5)
+	local gained = Interactions.attemptCollect(item, pos, Config.UnderOffset, false, setStatus)
+	if not gained and item and item.Parent and State.autoGather and not World.isBackpackFull() and #SingleToolMode.getPlayerTools() ~= 1 then
+		local retryPos = World.getInstancePosition(item) or pos
+		gained = Interactions.attemptCollect(item, retryPos, -1.8, true, setStatus)
 	end
 
-	local finalBag = getBackpackCount()
-	local confirmedGain = gainedItem
-		or (startingBag ~= nil and finalBag ~= nil and finalBag > startingBag)
-		or (not item or not item.Parent)
+	local finalBag = World.getBackpackCount()
+	local confirmedGain = gained or (startingBag ~= nil and finalBag ~= nil and finalBag > startingBag)
 
 	if confirmedGain then
-		local cooldownDuration = randomBetween(5.5, 6.5)
 		local cooldownStart = os.clock()
-		while (os.clock() - cooldownStart) < cooldownDuration do
-			if not autoGather or not screenGui.Parent or isBackpackFull() or #getPlayerTools() == 1 then
+		while (os.clock() - cooldownStart) < Config.PostCollectCooldown do
+			if not State.autoGather or not State.screenGui.Parent or World.isBackpackFull() or #SingleToolMode.getPlayerTools() == 1 then
 				break
 			end
-			local remaining = cooldownDuration - (os.clock() - cooldownStart)
-			setStateText(string.format("Next in %.1fs...", remaining))
-			if item and item.Parent then
-				keepUnderItemIfDrifted(item, pos, underEvidenceOffset)
-			end
+			setStatus(string.format("Next in %.1fs...", Config.PostCollectCooldown - (os.clock() - cooldownStart)))
 			task.wait(0.25)
 		end
 	end
 
+	State.lockedPos = nil
 	return confirmedGain, false
 end
 
-local function triggerDepositLegit(standPos)
-	local boat = findSpeedyBowrider()
-	local prompt = findBoatDepositPrompt(boat)
-
+function Interactions.triggerDeposit(standPos)
+	local boat = World.findSpeedyBowrider()
+	local prompt = World.findBoatDepositPrompt(boat)
 	if prompt and prompt.Parent and prompt.Enabled then
-		holdPromptLegit(prompt, standPos)
+		Interactions.holdPromptClean(prompt, standPos, false)
 		return
 	end
-
 	if VirtualInputManager then
 		pcall(function()
 			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-			task.wait(randomBetween(0.7, 1.1))
+			task.wait(randomBetween(0.6, 0.9))
 			VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
 		end)
 	end
 end
--- PART 3: Main Loops, 4s Post-Deposit Wait, Front Man TP Spam, Buttons & Cleanup
+-- ============================================================================
+-- PART 6: GUI, Cleanup & Main Loop Controller
+-- ============================================================================
 
-task.spawn(function()
-	while screenGui.Parent do
-		pcall(refreshStatusAndEsp)
-		pcall(updateFrontManHitboxes)
-		task.wait(0.5)
+local UI = {}
+
+function UI.setStateText(txt)
+	if State.ui.actionLabel then
+		State.ui.actionLabel.Text = "State: " .. tostring(txt)
 	end
-end)
+end
 
-task.spawn(function()
-	while screenGui.Parent do
-		if autoGather then
-			local aliveHrp = ensureAliveHrp(8)
-			if aliveHrp then
-				setNoclipEnabled(true)
-				setFloatHoldEnabled(true)
-				updateFrontManHitboxes()
+function UI.refreshStatusAndEsp()
+	if not State.screenGui or not State.screenGui.Parent then
+		return
+	end
+	local pos = World.getBowriderDeliverPos()
+	local items = World.getEvidenceItems()
+	local delText = pos and string.format("%d,%d,%d", pos.X, pos.Y, pos.Z) or "Bowrider"
+	local bagCount = World.getBackpackCount()
+	local bagText = bagCount and (" | Bag: " .. bagCount .. "/8") or ""
+	State.ui.statusLabel.Text = "UUIDs: " .. #items .. " | Del: " .. delText .. bagText
 
-				if #getPlayerTools() == 1 then
-					handleSingleToolFrontManSpam()
+	if not State.evidenceEsp then
+		Interactions.clearEsp()
+		return
+	end
+	for _, item in ipairs(items) do
+		local target = item:IsA("Model") and item
+			or item:FindFirstChildWhichIsA("BasePart", true)
+			or (item:IsA("BasePart") and item or nil)
+		if target and not target:FindFirstChild("EvdEspBox") then
+			local hl = Instance.new("Highlight")
+			hl.Name = "EvdEspBox"
+			hl.FillColor = Color3.fromRGB(0, 170, 255)
+			hl.OutlineColor = Color3.new(1, 1, 1)
+			hl.Parent = target
+		end
+	end
+end
+
+function UI.cleanup()
+	State.autoGather = false
+	State.evidenceEsp = false
+	State.showHitboxes = false
+	State.antiAfk = false
+	Movement.setNoclip(false)
+	Movement.setFloatHold(false)
+	SingleToolMode.restoreHitboxes()
+	Interactions.clearEsp()
+	State.disconnectAll()
+	if State.screenGui then
+		State.screenGui:Destroy()
+		State.screenGui = nil
+	end
+end
+
+function UI.build()
+	local existing = PlayerGui:FindFirstChild(Config.GuiName)
+	if existing then
+		existing:Destroy()
+	end
+
+	local sg = Instance.new("ScreenGui")
+	sg.Name = Config.GuiName
+	sg.ResetOnSpawn = false
+	sg.Parent = PlayerGui
+	State.screenGui = sg
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.new(0, 230, 0, 290)
+	frame.Position = UDim2.new(0.5, -115, 0.5, -145)
+	frame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+	frame.BorderSizePixel = 0
+	frame.Active = true
+	frame.Draggable = true
+	frame.Parent = sg
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -30, 0, 26)
+	title.Position = UDim2.new(0, 8, 0, 0)
+	title.BackgroundTransparency = 1
+	title.Text = "Evidence Auto"
+	title.TextColor3 = Color3.new(1, 1, 1)
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 13
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Parent = frame
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.new(0, 22, 0, 22)
+	closeBtn.Position = UDim2.new(1, -25, 0, 2)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(170, 45, 65)
+	closeBtn.Text = "X"
+	closeBtn.TextColor3 = Color3.new(1, 1, 1)
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 11
+	closeBtn.Parent = frame
+
+	local function makeBtn(text, y)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, -16, 0, 26)
+		b.Position = UDim2.new(0, 8, 0, y)
+		b.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+		b.Text = text
+		b.TextColor3 = Color3.new(1, 1, 1)
+		b.Font = Enum.Font.Gotham
+		b.TextSize = 11
+		b.Parent = frame
+		return b
+	end
+
+	local function makeLbl(text, y, color)
+		local l = Instance.new("TextLabel")
+		l.Size = UDim2.new(1, -16, 0, 18)
+		l.Position = UDim2.new(0, 8, 0, y)
+		l.BackgroundTransparency = 1
+		l.Text = text
+		l.TextColor3 = color
+		l.Font = Enum.Font.Gotham
+		l.TextSize = 10
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.Parent = frame
+		return l
+	end
+
+	local gatherBtn = makeBtn("Auto Gather: " .. (State.autoGather and "ON" or "OFF"), 30)
+	local espBtn = makeBtn("Evidence ESP: " .. (State.evidenceEsp and "ON" or "OFF"), 60)
+	local hitboxVisBtn = makeBtn("Show Hitboxes: " .. (State.showHitboxes and "ON" or "OFF"), 90)
+	local tpNextBtn = makeBtn("TP Closest Evidence", 120)
+	local setDelBtn = makeBtn("Set Deliver Pos", 150)
+	local tpDelBtn = makeBtn("TP Deliver Pos", 180)
+	local afkBtn = makeBtn("Anti-AFK: " .. (State.antiAfk and "ON" or "OFF"), 210)
+
+	State.ui.statusLabel = makeLbl("UUIDs: 0 | Del: Bowrider", 242, Color3.fromRGB(190, 190, 200))
+	State.ui.actionLabel = makeLbl("State: Ready", 262, Color3.fromRGB(120, 200, 255))
+
+	State.track(gatherBtn.MouseButton1Click:Connect(function()
+		State.autoGather = not State.autoGather
+		Config.save()
+		gatherBtn.Text = "Auto Gather: " .. (State.autoGather and "ON" or "OFF")
+		if State.autoGather then
+			World.findSpeedyBowrider()
+			World.getBowriderDeliverPos()
+			SingleToolMode.updateHitboxes()
+		else
+			if #SingleToolMode.getPlayerTools() ~= 1 then
+				SingleToolMode.restoreHitboxes()
+			end
+			State.lockedPos = nil
+		end
+		Movement.setNoclip(State.autoGather)
+		Movement.setFloatHold(State.autoGather)
+		UI.setStateText(State.autoGather and "Started" or "Stopped")
+	end))
+
+	State.track(espBtn.MouseButton1Click:Connect(function()
+		State.evidenceEsp = not State.evidenceEsp
+		Config.save()
+		espBtn.Text = "Evidence ESP: " .. (State.evidenceEsp and "ON" or "OFF")
+		UI.refreshStatusAndEsp()
+	end))
+
+	State.track(hitboxVisBtn.MouseButton1Click:Connect(function()
+		State.showHitboxes = not State.showHitboxes
+		Config.save()
+		hitboxVisBtn.Text = "Show Hitboxes: " .. (State.showHitboxes and "ON" or "OFF")
+		SingleToolMode.updateHitboxes()
+		UI.setStateText(State.showHitboxes and "Hitbox view ON" or "Hitbox view OFF")
+	end))
+
+	State.track(tpNextBtn.MouseButton1Click:Connect(function()
+		local item = World.findClosestEvidenceItem(nil)
+		if item then
+			task.spawn(function()
+				pcall(Interactions.collectItem, item, true, true, UI.setStateText)
+			end)
+		else
+			UI.setStateText("No UUIDs found")
+		end
+	end))
+
+	State.track(setDelBtn.MouseButton1Click:Connect(function()
+		local hrp = World.getAliveHrp()
+		if hrp then
+			local p = hrp.Position
+			State.deliverPos = Vector3.new(math.floor(p.X + 0.5), math.floor(p.Y + 0.5), math.floor(p.Z + 0.5))
+			State.manualDeliverOverride = true
+			UI.refreshStatusAndEsp()
+			UI.setStateText("Manual deliver pos saved")
+		end
+	end))
+
+	State.track(tpDelBtn.MouseButton1Click:Connect(function()
+		local target = World.getBowriderDeliverPos()
+		if typeof(target) == "Vector3" then
+			Movement.instantSnapTo(target + Vector3.new(0, Config.DepositYOffset, 0))
+			Movement.setFloatHold(false)
+			State.lockedPos = nil
+			UI.setStateText("TP'd to Bowrider")
+		else
+			UI.setStateText("Bowrider not found")
+		end
+	end))
+
+	State.track(afkBtn.MouseButton1Click:Connect(function()
+		State.antiAfk = not State.antiAfk
+		Config.save()
+		afkBtn.Text = "Anti-AFK: " .. (State.antiAfk and "ON" or "OFF")
+	end))
+
+	State.track(closeBtn.MouseButton1Click:Connect(UI.cleanup))
+end
+
+local Controller = {}
+
+function Controller.start()
+	Config.load()
+	UI.build()
+
+	if LocalPlayer.Character then
+		Movement.cacheCharacterParts(LocalPlayer.Character)
+	end
+	State.track(LocalPlayer.CharacterAdded:Connect(function(char)
+		task.wait(0.2)
+		Movement.cacheCharacterParts(char)
+	end))
+	State.track(LocalPlayer.Idled:Connect(function()
+		if State.antiAfk then
+			pcall(function()
+				VirtualUser:CaptureController()
+				VirtualUser:ClickButton2(Vector2.zero)
+			end)
+		end
+	end))
+
+	Movement.bindSimulation()
+
+	task.spawn(function()
+		while State.screenGui and State.screenGui.Parent do
+			pcall(UI.refreshStatusAndEsp)
+			pcall(SingleToolMode.updateHitboxes)
+			task.wait(0.5)
+		end
+	end)
+
+	task.spawn(function()
+		local checkedKit = false
+		while State.screenGui and State.screenGui.Parent do
+			if World.hasRegisterOrPrestige() then
+				UI.setStateText("Lobby detected -> waiting spot")
+				Movement.instantSnapTo(Config.LobbyWaitPos)
+				task.wait(1)
+			else
+				if not checkedKit then
+					checkedKit = true
+					World.ensureDetectiveKit()
 				end
 
-				if autoGather and #getPlayerTools() ~= 1 then
-					getBowriderDeliverPos()
+				if #SingleToolMode.getPlayerTools() == 1 then
+					SingleToolMode.runLoop(UI.setStateText)
+				elseif State.autoGather and World.ensureAliveHrp(8) then
+					Movement.setNoclip(true)
+					Movement.setFloatHold(true)
+					SingleToolMode.updateHitboxes()
 
-					local collectedCount = 0
-					local reachedFull = isBackpackFull()
-					local isFirstTargetInCycle = true
-					local skippedItems = {}
+					World.getBowriderDeliverPos()
+					local collected = 0
+					local isFirst = true
+					local attempted = {}
 
-					while autoGather and screenGui.Parent and not reachedFull and collectedCount < 8 and #getPlayerTools() ~= 1 do
-						if isBackpackFull() then
-							reachedFull = true
-							break
-						end
-
-						local item = findClosestEvidenceItem(skippedItems)
-						if not item then
-							if next(skippedItems) ~= nil then
-								table.clear(skippedItems)
-								item = findClosestEvidenceItem(nil)
-							end
-						end
-
+					while State.autoGather and State.screenGui and State.screenGui.Parent and not World.isBackpackFull() and collected < 8 and #SingleToolMode.getPlayerTools() ~= 1 do
+						local item = World.findClosestEvidenceItem(attempted)
 						if not item then
 							break
 						end
 
-						local useTpForThis = isFirstTargetInCycle
-						isFirstTargetInCycle = false
-
-						local ok, skippedDueToPlayer = false, false
+						attempted[item] = true
+						local useTp = isFirst
+						isFirst = false
+						local ok = false
 						pcall(function()
-							ok, skippedDueToPlayer = collectItemLegit(item, false, useTpForThis)
+							ok = Interactions.collectItem(item, false, useTp, UI.setStateText)
 						end)
 
 						if ok then
-							collectedCount += 1
-							if isBackpackFull() or collectedCount >= 8 then
-								reachedFull = true
-								break
-							end
-						elseif skippedDueToPlayer then
-							skippedItems[item] = true
+							collected += 1
 						else
-							task.wait(randomBetween(0.8, 1.4))
+							task.wait(randomBetween(0.6, 1.0))
 						end
 					end
 
-					local totalFound = #getEvidenceItems()
+					if (World.isBackpackFull() or collected >= 8) and State.autoGather and #SingleToolMode.getPlayerTools() ~= 1 then
+						UI.setStateText("Gliding to safe spot...")
+						Movement.slowGlideTo(Config.SafeSpotPos, false)
 
-					if (reachedFull or collectedCount >= 8) and autoGather and #getPlayerTools() ~= 1 then
-						setStateText("Gliding to safe spot...")
-						slowGlideTo(waitSpotPos, false)
-
-						local waitBeforeSubmit = randomBetween(40, 45)
+						local safeWait = randomBetween(Config.SafeWaitMin, Config.SafeWaitMax)
 						local waitStart = os.clock()
-						while (os.clock() - waitStart) < waitBeforeSubmit and autoGather and screenGui.Parent and #getPlayerTools() ~= 1 do
-							holdPosition(waitSpotPos)
-							local left = waitBeforeSubmit - (os.clock() - waitStart)
-							setStateText(string.format("At safe spot... (%.1fs)", left))
+						while (os.clock() - waitStart) < safeWait and State.autoGather and State.screenGui and State.screenGui.Parent and #SingleToolMode.getPlayerTools() ~= 1 do
+							Movement.holdPosition(Config.SafeSpotPos)
+							UI.setStateText(string.format("At safe spot... (%.1fs)", safeWait - (os.clock() - waitStart)))
 							task.wait(0.35)
 						end
 
-						if autoGather and #getPlayerTools() ~= 1 then
-							local targetDeliver = getBowriderDeliverPos()
+						if State.autoGather and #SingleToolMode.getPlayerTools() ~= 1 then
+							local targetDeliver = World.getBowriderDeliverPos()
 							if typeof(targetDeliver) == "Vector3" then
-								local depositStand = targetDeliver + Vector3.new(0, 2.5, 0)
-								setStateText("TP to Bowrider to submit...")
-								instantSnapTo(depositStand)
-								setFloatHoldEnabled(false)
-								task.wait(randomBetween(1.5, 2.2))
+								local depositStand = targetDeliver + Vector3.new(0, Config.DepositYOffset, 0)
+								UI.setStateText("TP to Bowrider...")
+								Movement.instantSnapTo(depositStand)
+								Movement.setFloatHold(false)
+								task.wait(randomBetween(1.2, 1.8))
 
-								local depositStart = os.clock()
-								while autoGather and screenGui.Parent and #getPlayerTools() ~= 1 do
-									local bagNow = getBackpackCount()
+								local depStart = os.clock()
+								while State.autoGather and State.screenGui and State.screenGui.Parent and #SingleToolMode.getPlayerTools() ~= 1 do
+									local bagNow = World.getBackpackCount()
 									if bagNow ~= nil and bagNow <= 0 then
-										setStateText("Backpack at 0!")
+										UI.setStateText("Backpack at 0!")
 										break
 									end
-									if bagNow == nil and (os.clock() - depositStart) >= 14 then
-										setStateText("Deposit window done")
+									if bagNow == nil and (os.clock() - depStart) >= 14 then
 										break
 									end
-
-									targetDeliver = getBowriderDeliverPos() or targetDeliver
-									depositStand = targetDeliver + Vector3.new(0, 2.5, 0)
-									local bagLabel = bagNow ~= nil and (tostring(bagNow) .. "/8") or "?/8"
-									setStateText("Depositing (" .. bagLabel .. ")...")
-									instantSnapTo(depositStand)
-									triggerDepositLegit(depositStand)
-									task.wait(randomBetween(1.4, 2.0))
+									targetDeliver = World.getBowriderDeliverPos() or targetDeliver
+									depositStand = targetDeliver + Vector3.new(0, Config.DepositYOffset, 0)
+									UI.setStateText("Depositing (" .. (bagNow and (bagNow .. "/8") or "?/8") .. ")...")
+									Movement.instantSnapTo(depositStand)
+									Interactions.triggerDeposit(depositStand)
+									task.wait(randomBetween(1.2, 1.8))
 								end
-								setNoclipEnabled(false)
+								State.lockedPos = nil
+								Movement.setNoclip(false)
 
 								local postStart = os.clock()
-								while autoGather and screenGui.Parent and (os.clock() - postStart) < postDepositWait and #getPlayerTools() ~= 1 do
-									local left = postDepositWait - (os.clock() - postStart)
-									setStateText(string.format("Deposited! Next in %.1fs", left))
+								while State.autoGather and State.screenGui and State.screenGui.Parent and (os.clock() - postStart) < Config.PostDepositWait do
+									UI.setStateText(string.format("Deposited! Next in %.1fs", Config.PostDepositWait - (os.clock() - postStart)))
 									task.wait(0.25)
 								end
 							else
-								setStateText("8/8 full - Bowrider not found!")
+								UI.setStateText("8/8 full - Bowrider not found!")
 								task.wait(1.5)
 							end
 						end
-					elseif autoGather and #getPlayerTools() ~= 1 then
-						setStateText("Scanning (" .. totalFound .. " found)")
+					elseif State.autoGather and #SingleToolMode.getPlayerTools() ~= 1 then
+						UI.setStateText("Scanning (" .. #World.getEvidenceItems() .. " found)")
 					end
+				else
+					State.lockedPos = nil
+					Movement.setNoclip(false)
+					SingleToolMode.restoreHitboxes()
 				end
+				task.wait(0.35)
 			end
-		else
-			setNoclipEnabled(false)
-			restoreFrontManHitboxes()
 		end
-		task.wait(0.35)
-	end
-end)
-
-gatherButton.MouseButton1Click:Connect(function()
-	autoGather = not autoGather
-	savedConfig.autoGather = autoGather
-	saveCurrentConfig()
-	gatherButton.Text = "Auto Gather: " .. (autoGather and "ON" or "OFF")
-	if autoGather then
-		findSpeedyBowrider()
-		getBowriderDeliverPos()
-		updateFrontManHitboxes()
-	else
-		restoreFrontManHitboxes()
-	end
-	setNoclipEnabled(autoGather)
-	setFloatHoldEnabled(autoGather)
-	setStateText(autoGather and "Started (-3.8 Under)" or "Stopped")
-end)
-
-espButton.MouseButton1Click:Connect(function()
-	evidenceEsp = not evidenceEsp
-	savedConfig.evidenceEsp = evidenceEsp
-	saveCurrentConfig()
-	espButton.Text = "Evidence ESP: " .. (evidenceEsp and "ON" or "OFF")
-	refreshStatusAndEsp()
-end)
-
-tpNextButton.MouseButton1Click:Connect(function()
-	local closestItem = findClosestEvidenceItem(nil)
-	if closestItem then
-		task.spawn(function()
-			pcall(collectItemLegit, closestItem, true, true)
-		end)
-	else
-		setStateText("No UUIDs found")
-	end
-end)
-
-setDeliverButton.MouseButton1Click:Connect(function()
-	local hrp = getAliveHrp()
-	if hrp then
-		local pos = hrp.Position
-		deliverPos = Vector3.new(math.floor(pos.X + 0.5), math.floor(pos.Y + 0.5), math.floor(pos.Z + 0.5))
-		manualDeliverOverride = true
-		refreshStatusAndEsp()
-		setStateText("Manual deliver pos saved")
-	end
-end)
-
-tpDeliverButton.MouseButton1Click:Connect(function()
-	local targetDeliver = getBowriderDeliverPos()
-	if typeof(targetDeliver) == "Vector3" then
-		instantSnapTo(targetDeliver + Vector3.new(0, 2.5, 0))
-		setFloatHoldEnabled(false)
-		setStateText("TP'd to Bowrider")
-	else
-		setStateText("Bowrider not found")
-	end
-end)
-
-afkButton.MouseButton1Click:Connect(function()
-	antiAfk = not antiAfk
-	savedConfig.antiAfk = antiAfk
-	saveCurrentConfig()
-	afkButton.Text = "Anti-AFK: " .. (antiAfk and "ON" or "OFF")
-end)
-
-if autoGather then
-	findSpeedyBowrider()
-	getBowriderDeliverPos()
-	updateFrontManHitboxes()
-	setNoclipEnabled(true)
-	setFloatHoldEnabled(true)
-	setStateText("Restored Auto Gather [Part 3]")
+	end)
 end
-refreshStatusAndEsp()
 
-closeButton.MouseButton1Click:Connect(function()
-	autoGather = false
-	evidenceEsp = false
-	noclipEnabled = false
-	floatHoldActive = false
-	antiAfk = false
-	setNoclipEnabled(false)
-	setFloatHoldEnabled(false)
-	restoreFrontManHitboxes()
-	clearEsp()
-	if stepConn then
-		stepConn:Disconnect()
-	end
-	screenGui:Destroy()
-end)
+Controller.start()
