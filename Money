@@ -227,7 +227,7 @@ end
 
 local gatherButton = createButton("Auto Gather: " .. (autoGather and "ON" or "OFF"), 30)
 local espButton = createButton("Evidence ESP: " .. (evidenceEsp and "ON" or "OFF"), 60)
-local tpNextButton = createButton("TP Next Evidence", 90)
+local tpNextButton = createButton("TP Closest Evidence", 90)
 local setDeliverButton = createButton("Set Deliver Pos", 120)
 local tpDeliverButton = createButton("TP Deliver Pos", 150)
 local afkButton = createButton("Anti-AFK: " .. (antiAfk and "ON" or "OFF"), 180)
@@ -412,6 +412,37 @@ local function getInstancePosition(obj)
 	end
 
 	return nil
+end
+
+local function findClosestEvidenceItem(excludedSet)
+	local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+	local items = getEvidenceItems()
+	if #items == 0 then
+		return nil
+	end
+
+	local origin = hrp and hrp.Position or nil
+	local closestItem = nil
+	local closestDist = math.huge
+
+	for _, item in ipairs(items) do
+		if item and item.Parent and (not excludedSet or not excludedSet[item]) then
+			local pos = getInstancePosition(item)
+			if pos then
+				if origin then
+					local dist = (pos - origin).Magnitude
+					if dist < closestDist then
+						closestDist = dist
+						closestItem = item
+					end
+				elseif not closestItem then
+					closestItem = item
+				end
+			end
+		end
+	end
+
+	return closestItem
 end
 
 local function hasPlayerNearPosition(pos, radius)
@@ -1060,36 +1091,51 @@ task.spawn(function()
 			if autoGather and #getPlayerTools() ~= 1 then
 				getBowriderDeliverPos()
 
-				local items = getEvidenceItems()
 				local collectedCount = 0
 				local reachedFull = isBackpackFull()
 				local isFirstTargetInCycle = true
+				local skippedItems = {}
 
-				if not reachedFull then
-					for _, item in ipairs(items) do
-						if not autoGather or collectedCount >= 8 or isBackpackFull() or #getPlayerTools() == 1 then
-							break
-						end
-						if item and item.Parent then
-							local useTpForThis = isFirstTargetInCycle
-							isFirstTargetInCycle = false
+				while autoGather and screenGui.Parent and not reachedFull and collectedCount < 8 and #getPlayerTools() ~= 1 do
+					if isBackpackFull() then
+						reachedFull = true
+						break
+					end
 
-							local ok, skippedDueToPlayer = false, false
-							pcall(function()
-								ok, skippedDueToPlayer = collectItemLegit(item, false, useTpForThis)
-							end)
-							if ok then
-								collectedCount += 1
-								if isBackpackFull() or collectedCount >= 8 then
-									reachedFull = true
-									break
-								end
-							elseif not skippedDueToPlayer then
-								task.wait(randomBetween(1.5, 2.5))
-							end
+					local item = findClosestEvidenceItem(skippedItems)
+					if not item then
+						if next(skippedItems) ~= nil then
+							table.clear(skippedItems)
+							item = findClosestEvidenceItem(nil)
 						end
 					end
+
+					if not item then
+						break
+					end
+
+					local useTpForThis = isFirstTargetInCycle
+					isFirstTargetInCycle = false
+
+					local ok, skippedDueToPlayer = false, false
+					pcall(function()
+						ok, skippedDueToPlayer = collectItemLegit(item, false, useTpForThis)
+					end)
+
+					if ok then
+						collectedCount += 1
+						if isBackpackFull() or collectedCount >= 8 then
+							reachedFull = true
+							break
+						end
+					elseif skippedDueToPlayer then
+						skippedItems[item] = true
+					else
+						task.wait(randomBetween(1.5, 2.5))
+					end
 				end
+
+				local totalFound = #getEvidenceItems()
 
 				if (reachedFull or collectedCount >= 8) and autoGather and #getPlayerTools() ~= 1 then
 					setStateText("Gliding to safe spot...")
@@ -1147,7 +1193,7 @@ task.spawn(function()
 						end
 					end
 				elseif autoGather and #getPlayerTools() ~= 1 then
-					setStateText("Scanning (" .. #items .. " found)")
+					setStateText("Scanning (" .. totalFound .. " found)")
 				end
 			end
 		else
@@ -1172,7 +1218,7 @@ gatherButton.MouseButton1Click:Connect(function()
 	end
 	setNoclipEnabled(autoGather)
 	setFloatHoldEnabled(autoGather)
-	setStateText(autoGather and "Started (-3.2 Under+Glide)" or "Stopped")
+	setStateText(autoGather and "Started (Closest -3.2)" or "Stopped")
 end)
 
 espButton.MouseButton1Click:Connect(function()
@@ -1184,10 +1230,10 @@ espButton.MouseButton1Click:Connect(function()
 end)
 
 tpNextButton.MouseButton1Click:Connect(function()
-	local items = getEvidenceItems()
-	if #items > 0 then
+	local closestItem = findClosestEvidenceItem(nil)
+	if closestItem then
 		task.spawn(function()
-			pcall(collectItemLegit, items[1], true, true)
+			pcall(collectItemLegit, closestItem, true, true)
 		end)
 	else
 		setStateText("No UUIDs found")
