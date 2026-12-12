@@ -1,8 +1,18 @@
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local ProximityPromptService = game:GetService("ProximityPromptService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
 local VirtualUser = game:GetService("VirtualUser")
+local HttpService = game:GetService("HttpService")
+
+pcall(function()
+	local remotesFolder = ReplicatedStorage:FindFirstChild("Remotes")
+	local purchaseDetective = remotesFolder and remotesFolder:FindFirstChild("PurchaseDetective")
+	if purchaseDetective then
+		purchaseDetective:InvokeServer()
+	end
+end)
 
 local player = Players.LocalPlayer or Players.PlayerAdded:Wait()
 local playerGui = player:WaitForChild("PlayerGui")
@@ -11,14 +21,53 @@ if playerGui:FindFirstChild("PlainEvidenceGui") then
 	playerGui.PlainEvidenceGui:Destroy()
 end
 
+local configFileName = "PlainEvidenceGui_Config.json"
+local savedConfig = {
+	autoGather = false,
+	evidenceEsp = false,
+	antiAfk = false
+}
+
+local function loadSavedConfig()
+	if type(isfile) == "function" and type(readfile) == "function" then
+		local ok, raw = pcall(function()
+			if isfile(configFileName) then
+				return readfile(configFileName)
+			end
+			return nil
+		end)
+		if ok and type(raw) == "string" and #raw > 0 then
+			local decodedOk, decoded = pcall(function()
+				return HttpService:JSONDecode(raw)
+			end)
+			if decodedOk and type(decoded) == "table" then
+				savedConfig.autoGather = decoded.autoGather == true
+				savedConfig.evidenceEsp = decoded.evidenceEsp == true
+				savedConfig.antiAfk = decoded.antiAfk == true
+			end
+		end
+	end
+end
+
+local function saveCurrentConfig()
+	if type(writefile) == "function" then
+		pcall(function()
+			local encoded = HttpService:JSONEncode(savedConfig)
+			writefile(configFileName, encoded)
+		end)
+	end
+end
+
+loadSavedConfig()
+
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "PlainEvidenceGui"
 screenGui.ResetOnSpawn = false
 screenGui.Parent = playerGui
 
 local mainFrame = Instance.new("Frame")
-mainFrame.Size = UDim2.new(0, 230, 0, 290)
-mainFrame.Position = UDim2.new(0.5, -115, 0.5, -145)
+mainFrame.Size = UDim2.new(0, 230, 0, 260)
+mainFrame.Position = UDim2.new(0.5, -115, 0.5, -130)
 mainFrame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
 mainFrame.BorderSizePixel = 0
 mainFrame.Active = true
@@ -46,19 +95,20 @@ closeButton.Font = Enum.Font.GothamBold
 closeButton.TextSize = 11
 closeButton.Parent = mainFrame
 
-local autoGather = false
-local evidenceEsp = false
+local autoGather = savedConfig.autoGather
+local evidenceEsp = savedConfig.evidenceEsp
 local noclipFloat = false
 local instantPrompt = false
-local antiAfk = false
-local antiVoid = false
-local rescuingVoid = false
+local antiAfk = savedConfig.antiAfk
 
+local waitSpotPos = Vector3.new(-2812, -879, 15556)
 local deliverPos = nil
-local lastSafePos = nil
+local manualDeliverOverride = false
 local floatY = nil
 local savedCanCollide = {}
 local savedHoldDurations = {}
+local cachedDepositTargets = {}
+local lastDepositScanClock = 0
 
 local function randomBetween(minValue, maxValue)
 	local scaledMin = math.floor(minValue * 100)
@@ -79,13 +129,12 @@ local function createButton(labelText, yPos)
 	return button
 end
 
-local gatherButton = createButton("Auto Gather: OFF", 30)
-local espButton = createButton("Evidence ESP: OFF", 60)
+local gatherButton = createButton("Auto Gather: " .. (autoGather and "ON" or "OFF"), 30)
+local espButton = createButton("Evidence ESP: " .. (evidenceEsp and "ON" or "OFF"), 60)
 local tpNextButton = createButton("TP Under Next Evidence", 90)
 local setDeliverButton = createButton("Set Deliver Pos", 120)
 local tpDeliverButton = createButton("TP Deliver Pos", 150)
-local afkButton = createButton("Anti-AFK: OFF", 180)
-local voidButton = createButton("Anti-Void: OFF", 210)
+local afkButton = createButton("Anti-AFK: " .. (antiAfk and "ON" or "OFF"), 180)
 
 local function createLabel(text, yPos, color)
 	local label = Instance.new("TextLabel")
@@ -101,8 +150,8 @@ local function createLabel(text, yPos, color)
 	return label
 end
 
-local statusLabel = createLabel("UUIDs: 0 | Deliver: None", 242, Color3.fromRGB(190, 190, 200))
-local actionLabel = createLabel("State: Idle", 262, Color3.fromRGB(120, 200, 255))
+local statusLabel = createLabel("UUIDs: 0 | Del: Auto", 212, Color3.fromRGB(190, 190, 200))
+local actionLabel = createLabel("State: Idle", 232, Color3.fromRGB(120, 200, 255))
 
 local function setStateText(text)
 	actionLabel.Text = "State: " .. tostring(text)
@@ -122,14 +171,24 @@ local function makePromptInstant(prompt)
 end
 
 local function setInstantPromptEnabled(enabled)
-	instantPrompt = enabled == true
+	local nextState = enabled == true
+	if instantPrompt == nextState and nextState then
+		return
+	end
+	instantPrompt = nextState
+
 	if instantPrompt then
-		pcall(function()
-			for _, desc in ipairs(workspace:GetDescendants()) do
-				if desc:IsA("ProximityPrompt") then
-					makePromptInstant(desc)
+		task.spawn(function()
+			pcall(function()
+				for _, desc in ipairs(workspace:GetDescendants()) do
+					if not instantPrompt or not screenGui.Parent then
+						break
+					end
+					if desc:IsA("ProximityPrompt") then
+						makePromptInstant(desc)
+					end
 				end
-			end
+			end)
 		end)
 		return
 	end
@@ -177,40 +236,38 @@ local stepConn = RunService.Stepped:Connect(function()
 		return
 	end
 
-	pcall(function()
-		local character = player.Character
-		local hrp = character and character:FindFirstChild("HumanoidRootPart")
-		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		if not character or not hrp then
-			return
-		end
+	local character = player.Character
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not character or not hrp then
+		return
+	end
 
-		for _, desc in ipairs(character:GetDescendants()) do
-			if desc:IsA("BasePart") and desc.CanCollide then
-				if savedCanCollide[desc] == nil then
-					savedCanCollide[desc] = true
-				end
-				desc.CanCollide = false
+	for _, part in ipairs(character:GetChildren()) do
+		if part:IsA("BasePart") and part.CanCollide then
+			if savedCanCollide[part] == nil then
+				savedCanCollide[part] = true
 			end
+			part.CanCollide = false
 		end
+	end
 
-		if hrp.Anchored then
-			return
-		end
+	if hrp.Anchored then
+		return
+	end
 
-		floatY = floatY or hrp.Position.Y
-		if humanoid and humanoid.MoveDirection.Magnitude < 0.05 then
-			local velocity = hrp.AssemblyLinearVelocity
-			if velocity.Y < 0 then
-				hrp.AssemblyLinearVelocity = Vector3.new(velocity.X * 0.5, 0, velocity.Z * 0.5)
-			end
-			if math.abs(hrp.Position.Y - floatY) > 0.15 then
-				hrp.CFrame = CFrame.new(hrp.Position.X, floatY, hrp.Position.Z) * hrp.CFrame.Rotation
-			end
-		else
-			floatY = hrp.Position.Y
+	floatY = floatY or hrp.Position.Y
+	if humanoid and humanoid.MoveDirection.Magnitude < 0.05 then
+		local velocity = hrp.AssemblyLinearVelocity
+		if velocity.Y < 0 then
+			hrp.AssemblyLinearVelocity = Vector3.new(velocity.X * 0.5, 0, velocity.Z * 0.5)
 		end
-	end)
+		if math.abs(hrp.Position.Y - floatY) > 0.15 then
+			hrp.CFrame = CFrame.new(hrp.Position.X, floatY, hrp.Position.Z) * hrp.CFrame.Rotation
+		end
+	else
+		floatY = hrp.Position.Y
+	end
 end)
 
 player.Idled:Connect(function()
@@ -268,31 +325,31 @@ local function getEvidenceItems()
 	return items
 end
 
-local function getItemPosition(item)
-	if not item or not item.Parent then
+local function getInstancePosition(obj)
+	if not obj or not obj.Parent then
 		return nil
 	end
-	if item:IsA("BasePart") then
-		return item.Position
+	if obj:IsA("BasePart") then
+		return obj.Position
 	end
-	if item:IsA("Model") then
-		if item.PrimaryPart then
-			return item.PrimaryPart.Position
+	if obj:IsA("Model") then
+		if obj.PrimaryPart then
+			return obj.PrimaryPart.Position
 		end
 		local ok, pivot = pcall(function()
-			return item:GetPivot()
+			return obj:GetPivot()
 		end)
 		if ok and typeof(pivot) == "CFrame" then
 			return pivot.Position
 		end
 	end
 
-	local part = item:FindFirstChildWhichIsA("BasePart", true)
+	local part = obj:FindFirstChildWhichIsA("BasePart", true)
 	if part then
 		return part.Position
 	end
 
-	for _, desc in ipairs(item:GetDescendants()) do
+	for _, desc in ipairs(obj:GetDescendants()) do
 		if desc:IsA("Model") then
 			local ok, pivot = pcall(function()
 				return desc:GetPivot()
@@ -304,6 +361,72 @@ local function getItemPosition(item)
 	end
 
 	return nil
+end
+
+local function matchesDeposit(value)
+	local lower = string.lower(tostring(value or ""))
+	return string.find(lower, "deliver", 1, true)
+		or string.find(lower, "deposit", 1, true)
+		or string.find(lower, "submit", 1, true)
+		or string.find(lower, "turn", 1, true)
+		or string.find(lower, "evidence", 1, true)
+end
+
+local function scanDepositTargets()
+	local foundPos = nil
+	local targets = {}
+
+	pcall(function()
+		for _, desc in ipairs(workspace:GetDescendants()) do
+			if desc:IsA("ProximityPrompt") then
+				local parentName = desc.Parent and desc.Parent.Name
+				if matchesDeposit(parentName) or matchesDeposit(desc.ActionText) or matchesDeposit(desc.ObjectText) then
+					table.insert(targets, { kind = "prompt", obj = desc })
+					if not foundPos then
+						foundPos = getInstancePosition(desc.Parent) or getInstancePosition(desc)
+					end
+				end
+			elseif desc:IsA("ClickDetector") then
+				local parentName = desc.Parent and desc.Parent.Name
+				if matchesDeposit(parentName) then
+					table.insert(targets, { kind = "click", obj = desc })
+					if not foundPos then
+						foundPos = getInstancePosition(desc.Parent)
+					end
+				end
+			elseif desc:IsA("TouchTransmitter") and desc.Parent and desc.Parent:IsA("BasePart") then
+				local grandParentName = desc.Parent.Parent and desc.Parent.Parent.Name
+				if matchesDeposit(desc.Parent.Name) or matchesDeposit(grandParentName) then
+					table.insert(targets, { kind = "touch", part = desc.Parent })
+					if not foundPos then
+						foundPos = desc.Parent.Position
+					end
+				end
+			elseif desc:IsA("BasePart") and not foundPos then
+				local grandParentName = desc.Parent and desc.Parent.Name
+				if (matchesDeposit(desc.Name) or matchesDeposit(grandParentName)) and not string.find(string.lower(desc.Name), "instance", 1, true) then
+					foundPos = desc.Position
+				end
+			end
+		end
+	end)
+
+	cachedDepositTargets = targets
+	lastDepositScanClock = os.clock()
+	if foundPos and not manualDeliverOverride then
+		deliverPos = foundPos
+	end
+	return foundPos
+end
+
+local function ensureDeliverPos(forceScan)
+	if manualDeliverOverride and typeof(deliverPos) == "Vector3" then
+		return deliverPos
+	end
+	if forceScan or (typeof(deliverPos) ~= "Vector3" and (os.clock() - lastDepositScanClock) > 4) then
+		scanDepositTargets()
+	end
+	return deliverPos
 end
 
 local function teleportTo(position, yOffset)
@@ -346,11 +469,12 @@ local function clearEsp()
 end
 
 local function refreshStatusAndEsp()
+	ensureDeliverPos(false)
 	local items = getEvidenceItems()
-	local deliverText = deliverPos and string.format("%d,%d,%d", deliverPos.X, deliverPos.Y, deliverPos.Z) or "None"
+	local deliverText = deliverPos and string.format("%d,%d,%d", deliverPos.X, deliverPos.Y, deliverPos.Z) or "Searching..."
 	local bagCount = getBackpackCount()
 	local bagSuffix = bagCount and (" | Bag: " .. bagCount .. "/8") or ""
-	statusLabel.Text = "UUIDs: " .. #items .. " | Deliver: " .. deliverText .. bagSuffix
+	statusLabel.Text = "UUIDs: " .. #items .. " | Del: " .. deliverText .. bagSuffix
 
 	if not evidenceEsp then
 		clearEsp()
@@ -441,14 +565,10 @@ end
 
 local function collectUnderItem(item, singleOnly)
 	local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-	local pos = getItemPosition(item)
+	local pos = getInstancePosition(item)
 	if not hrp or not pos then
 		setStateText("No pos on " .. tostring(item and item.Name))
 		return false
-	end
-
-	if hrp.Position.Y > (workspace.FallenPartsDestroyHeight + 25) then
-		lastSafePos = hrp.Position
 	end
 
 	local startingBag = getBackpackCount()
@@ -478,7 +598,7 @@ local function collectUnderItem(item, singleOnly)
 		setStateText(string.format("Under item... (%.1fs)", remaining))
 
 		if item and item.Parent then
-			local currentPos = getItemPosition(item)
+			local currentPos = getInstancePosition(item)
 			if currentPos then
 				teleportTo(currentPos + Vector3.new(0, -2.5, 0), 0)
 			end
@@ -491,69 +611,32 @@ local function collectUnderItem(item, singleOnly)
 	return true
 end
 
-local function matchesDeposit(value)
-	local lower = string.lower(tostring(value or ""))
-	return string.find(lower, "deliver", 1, true)
-		or string.find(lower, "deposit", 1, true)
-		or string.find(lower, "submit", 1, true)
-		or string.find(lower, "turn", 1, true)
-		or string.find(lower, "evidence", 1, true)
-end
-
 local function triggerDeposit()
+	if #cachedDepositTargets == 0 and (os.clock() - lastDepositScanClock) > 5 then
+		scanDepositTargets()
+	end
+
 	local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-	pcall(function()
-		for _, desc in ipairs(workspace:GetDescendants()) do
-			if desc:IsA("ProximityPrompt") and desc.Enabled then
-				local parentName = desc.Parent and desc.Parent.Name
-				if matchesDeposit(parentName) or matchesDeposit(desc.ActionText) or matchesDeposit(desc.ObjectText) then
-					triggerPromptNow(desc)
-				end
-			elseif desc:IsA("ClickDetector") and type(fireclickdetector) == "function" then
-				if matchesDeposit(desc.Parent and desc.Parent.Name) then
-					pcall(fireclickdetector, desc, 0)
-				end
-			elseif desc:IsA("TouchTransmitter") and desc.Parent and desc.Parent:IsA("BasePart") and hrp and type(firetouchinterest) == "function" then
-				local grandParentName = desc.Parent.Parent and desc.Parent.Parent.Name
-				if matchesDeposit(desc.Parent.Name) or matchesDeposit(grandParentName) then
-					pcall(firetouchinterest, hrp, desc.Parent, 0)
-					task.wait(randomBetween(0.015, 0.04))
-					pcall(firetouchinterest, hrp, desc.Parent, 1)
-				end
-			end
+	for _, entry in ipairs(cachedDepositTargets) do
+		if entry.kind == "prompt" and entry.obj and entry.obj.Parent and entry.obj.Enabled then
+			triggerPromptNow(entry.obj)
+		elseif entry.kind == "click" and entry.obj and entry.obj.Parent and type(fireclickdetector) == "function" then
+			pcall(fireclickdetector, entry.obj, 0)
+		elseif entry.kind == "touch" and entry.part and entry.part.Parent and hrp and type(firetouchinterest) == "function" then
+			pcall(function()
+				firetouchinterest(hrp, entry.part, 0)
+				task.wait(randomBetween(0.015, 0.04))
+				firetouchinterest(hrp, entry.part, 1)
+			end)
 		end
-	end)
+	end
+
 	pressKey(Enum.KeyCode.E)
 end
 task.spawn(function()
 	while screenGui.Parent do
-		if antiVoid and not rescuingVoid then
-			pcall(function()
-				local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-				local humanoid = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
-				if hrp and not hrp.Anchored then
-					local dangerY = workspace.FallenPartsDestroyHeight + 25
-					local isDead = humanoid and humanoid:GetState() == Enum.HumanoidStateType.Dead
-					if hrp.Position.Y <= dangerY or isDead then
-						rescuingVoid = true
-						setStateText("Anti-Void rescue!")
-						teleportTo(deliverPos or lastSafePos or Vector3.new(0, 25, 0), 0)
-						task.wait(0.2)
-						rescuingVoid = false
-					elseif hrp.Position.Y > (dangerY + 20) and (not humanoid or humanoid.FloorMaterial ~= Enum.Material.Air) then
-						lastSafePos = hrp.Position
-					end
-				end
-			end)
-		end
-		task.wait(0.1)
-	end
-end)
-
-task.spawn(function()
-	while screenGui.Parent do
 		pcall(refreshStatusAndEsp)
-		task.wait(0.5)
+		task.wait(0.75)
 	end
 end)
 
@@ -562,6 +645,7 @@ task.spawn(function()
 		if autoGather then
 			setNoclipFloatEnabled(true)
 			setInstantPromptEnabled(true)
+			ensureDeliverPos(false)
 
 			local items = getEvidenceItems()
 			local collectedCount = 0
@@ -591,27 +675,44 @@ task.spawn(function()
 			end
 
 			if (reachedFull or collectedCount >= 8) and autoGather then
+				teleportTo(waitSpotPos, 0)
 				local waitBeforeSubmit = randomBetween(10, 20)
-				setStateText(string.format("8/8 full! Waiting %.1fs...", waitBeforeSubmit))
-				task.wait(waitBeforeSubmit)
+				local waitStart = os.clock()
+				while (os.clock() - waitStart) < waitBeforeSubmit and autoGather and screenGui.Parent do
+					teleportTo(waitSpotPos, 0)
+					local left = waitBeforeSubmit - (os.clock() - waitStart)
+					setStateText(string.format("At wait spot... (%.1fs)", left))
+					task.wait(0.3)
+				end
 
 				if autoGather then
 					setNoclipFloatEnabled(false)
-					if typeof(deliverPos) == "Vector3" then
+					local targetDeliver = ensureDeliverPos(true)
+					if typeof(targetDeliver) == "Vector3" then
 						setStateText("Noclip OFF -> TP to deposit")
-						teleportTo(deliverPos, 0)
+						teleportTo(targetDeliver, 0)
 						task.wait(randomBetween(0.25, 0.55))
 
-						local depositWindow = randomBetween(1.8, 2.5)
 						local depositStart = os.clock()
-						while (os.clock() - depositStart) < depositWindow and autoGather and screenGui.Parent do
-							local left = depositWindow - (os.clock() - depositStart)
-							setStateText(string.format("Depositing... (%.1fs)", left))
+						while autoGather and screenGui.Parent do
+							local bagNow = getBackpackCount()
+							if bagNow ~= nil and bagNow <= 0 then
+								setStateText("Backpack at 0!")
+								break
+							end
+							if bagNow == nil and (os.clock() - depositStart) >= 8 then
+								setStateText("Deposit window done")
+								break
+							end
+
+							local bagLabel = bagNow ~= nil and (tostring(bagNow) .. "/8") or "?/8"
+							setStateText("Depositing (" .. bagLabel .. ")...")
+							teleportTo(targetDeliver, 0)
 							triggerDeposit()
 							task.wait(randomBetween(0.28, 0.52))
 						end
 					else
-						setStateText("8/8 full - Set Deliver Pos!")
+						setStateText("8/8 full - No deliver spot found!")
 						task.wait(1.5)
 					end
 				end
@@ -625,7 +726,14 @@ end)
 
 gatherButton.MouseButton1Click:Connect(function()
 	autoGather = not autoGather
+	savedConfig.autoGather = autoGather
+	saveCurrentConfig()
 	gatherButton.Text = "Auto Gather: " .. (autoGather and "ON" or "OFF")
+	if autoGather then
+		task.spawn(function()
+			scanDepositTargets()
+		end)
+	end
 	setNoclipFloatEnabled(autoGather)
 	setInstantPromptEnabled(autoGather)
 	setStateText(autoGather and "Started (Noclip+PP ON)" or "Stopped")
@@ -633,6 +741,8 @@ end)
 
 espButton.MouseButton1Click:Connect(function()
 	evidenceEsp = not evidenceEsp
+	savedConfig.evidenceEsp = evidenceEsp
+	saveCurrentConfig()
 	espButton.Text = "Evidence ESP: " .. (evidenceEsp and "ON" or "OFF")
 	refreshStatusAndEsp()
 end)
@@ -651,29 +761,39 @@ setDeliverButton.MouseButton1Click:Connect(function()
 	if hrp then
 		local pos = hrp.Position
 		deliverPos = Vector3.new(math.floor(pos.X + 0.5), math.floor(pos.Y + 0.5), math.floor(pos.Z + 0.5))
-		lastSafePos = deliverPos
+		manualDeliverOverride = true
 		refreshStatusAndEsp()
-		setStateText("Deliver pos saved")
+		setStateText("Manual deliver pos saved")
 	end
 end)
 
 tpDeliverButton.MouseButton1Click:Connect(function()
-	if typeof(deliverPos) == "Vector3" then
+	local targetDeliver = ensureDeliverPos(true)
+	if typeof(targetDeliver) == "Vector3" then
 		setNoclipFloatEnabled(false)
-		teleportTo(deliverPos, 0)
+		teleportTo(targetDeliver, 0)
 		setStateText("TP'd to deliver")
+	else
+		setStateText("Deliver spot not found")
 	end
 end)
 
 afkButton.MouseButton1Click:Connect(function()
 	antiAfk = not antiAfk
+	savedConfig.antiAfk = antiAfk
+	saveCurrentConfig()
 	afkButton.Text = "Anti-AFK: " .. (antiAfk and "ON" or "OFF")
 end)
 
-voidButton.MouseButton1Click:Connect(function()
-	antiVoid = not antiVoid
-	voidButton.Text = "Anti-Void: " .. (antiVoid and "ON" or "OFF")
-end)
+if autoGather then
+	task.spawn(function()
+		scanDepositTargets()
+	end)
+	setNoclipFloatEnabled(true)
+	setInstantPromptEnabled(true)
+	setStateText("Restored Auto Gather")
+end
+refreshStatusAndEsp()
 
 closeButton.MouseButton1Click:Connect(function()
 	autoGather = false
@@ -681,7 +801,6 @@ closeButton.MouseButton1Click:Connect(function()
 	noclipFloat = false
 	instantPrompt = false
 	antiAfk = false
-	antiVoid = false
 	setInstantPromptEnabled(false)
 	setNoclipFloatEnabled(false)
 	clearEsp()
