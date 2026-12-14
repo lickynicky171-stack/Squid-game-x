@@ -2945,6 +2945,145 @@ local postStart = os.clock()
 while State.autoGather and State.screenGui and State.screenGui.Parent and (os.clock() - postStart) < Config.PostDepositWait do
 UI.setStateText(string.format("Deposited! Next in %.1fs", Config.PostDepositWait - (os.clock() - postStart)))
 task.wait(0.25)
+-- Hook-in additions for Squid game x testing.lua.txt
+local NewRuleState = {
+	enabled = true,
+	evidenceCount = 0,
+	runningCycle = false,
+	nearbyRadius = (Config and Config.PlayerDetectRadius) or 85,
+}
+
+local function getRootPart()
+	local char = LocalPlayer.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function tapKey(keyCode)
+	VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+	task.wait(0.05)
+	VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+end
+
+local function leftClick()
+	local mouse = LocalPlayer:GetMouse()
+	local x = (mouse and mouse.X) or 500
+	local y = (mouse and mouse.Y) or 500
+	VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
+	task.wait(0.05)
+	VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+end
+
+local function pressTwoClickTwo()
+	tapKey(Enum.KeyCode.Two)
+	task.wait(0.1)
+	leftClick()
+	task.wait(0.1)
+	tapKey(Enum.KeyCode.Two)
+end
+
+local function goToSafeSpotAndRunCycle()
+	if NewRuleState.runningCycle then
+		return
+	end
+	NewRuleState.runningCycle = true
+
+	local ok, err = pcall(function()
+		local root = getRootPart()
+		local safePos = (Config and Config.SafeSpotPos) or Vector3.new(7776, 49, 4066)
+		if root then
+			root.CFrame = CFrame.new(safePos + Vector3.new(0, 3, 0))
+		end
+
+		pressTwoClickTwo()
+		task.wait(16.8)
+		pressTwoClickTwo()
+	end)
+
+	NewRuleState.runningCycle = false
+	if not ok then
+		warn("Safe spot cycle error:", err)
+	end
+end
+
+-- Call this whenever 1 piece of evidence is collected
+local function onNewEvidenceCollected()
+	if not NewRuleState.enabled then
+		return
+	end
+	NewRuleState.evidenceCount += 1
+	if NewRuleState.evidenceCount % 3 == 0 then
+		task.spawn(goToSafeSpotAndRunCycle)
+	end
+end
+
+-- Pass your current evidence list (array of BaseParts or Models) and current evidence item/pos
+local function checkNearEvidenceAndEscape(evidenceItems, currentEvidence)
+	if not NewRuleState.enabled or NewRuleState.runningCycle or type(evidenceItems) ~= "table" then
+		return false
+	end
+
+	local root = getRootPart()
+	if not root then
+		return false
+	end
+
+	local function getItemPos(item)
+		if typeof(item) == "Vector3" then
+			return item
+		elseif typeof(item) == "CFrame" then
+			return item.Position
+		elseif typeof(item) == "Instance" then
+			if item:IsA("BasePart") then
+				return item.Position
+			elseif item:IsA("Model") then
+				if item.PrimaryPart then
+					return item.PrimaryPart.Position
+				end
+				local p = item:FindFirstChildWhichIsA("BasePart", true)
+				return p and p.Position
+			end
+		end
+		return nil
+	end
+
+	local function hasOtherPlayerNear(pos)
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer and plr.Character then
+				local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
+				if hrp and (hrp.Position - pos).Magnitude <= NewRuleState.nearbyRadius then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	local activePos = getItemPos(currentEvidence)
+	if activePos and (root.Position - activePos).Magnitude <= NewRuleState.nearbyRadius and hasOtherPlayerNear(activePos) then
+		local furthestPos = nil
+		local maxDist = -1
+
+		for _, item in ipairs(evidenceItems) do
+			if item ~= currentEvidence then
+				local pos = getItemPos(item)
+				if pos and (not activePos or (pos - activePos).Magnitude > 1) then
+					local d = (pos - root.Position).Magnitude
+					if d > maxDist then
+						maxDist = d
+						furthestPos = pos
+					end
+				end
+			end
+		end
+
+		if furthestPos then
+			root.CFrame = CFrame.new(furthestPos + Vector3.new(0, 3, 0))
+			return true
+		end
+	end
+
+	return false
+end
 end
 end
 end
