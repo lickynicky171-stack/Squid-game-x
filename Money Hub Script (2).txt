@@ -1,0 +1,1499 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+local dataFolder = workspace:WaitForChild("Data")
+
+-- Configuration
+local ORBIT_Y = -8.5
+local UNDERGROUND_OFFSET_Y = -8.5 -- How far below the evidence's Y position to stay underground
+local COLLECT_Y = -2.5
+local CIRCLE_DURATION = 11
+local ORBIT_RADIUS = 8
+local ANGULAR_SPEED = 2.2 -- radians per second
+local GLIDE_SPEED = 110 -- Studs per second (Blox Fruits-style constant-speed tween glide)
+local MIN_GLIDE_TIME = 0.25
+local MAX_GLIDE_TIME = 6.0
+local TP_DISTANCE_THRESHOLD = 140 -- Studs: TP underground if further than this, glide if closer
+
+local COLLECT_PROMPT_TEXT = "Collect"
+
+-- Four detective tools check (matches if you have 4 detective tools or the 4 listed names)
+local REQUIRED_DETECTIVE_TOOLS_COUNT = 4
+local DETECTIVE_TOOL_NAMES = {
+	-- Add exact tool names here if needed, e.g. "DetectiveTool1", "DetectiveTool2", "DetectiveTool3", "DetectiveTool4"
+}
+
+local MAX_EVIDENCE = 8
+local SAFE_SPOT = Vector3.new(8038, -21, 4345)
+local SAFE_GLIDE_SPEED = 120 -- Studs per second when gliding to safe spot
+local SAFE_MIN_GLIDE_TIME = 1.5
+local SAFE_MAX_GLIDE_TIME = 8.0
+local WAIT_CHOICES = { 56, 58, 60 }
+local THREE_EVIDENCE_STEP = 3
+
+local LOBBY_WAIT_SPOT = Vector3.new(315, 18, -627)
+local LOBBY_MARKERS = {
+	"CharacterEditor",
+	"Christmas",
+	"Crates",
+	"CratesStand",
+	"Leaderboards",
+	"PlayerStatsEditor",
+	"Spawns",
+	"UITriggers",
+	"GiftBox",
+	"PrestigeDoor",
+	"Beam"
+}
+
+local BOWRIDER_NAME = "Speedy Bowrider"
+local HIGHLIGHTED_MESH_NAME = "Meshes/1boat3_Plane.022"
+local DEPOSIT_WAIT_TIME = 2.7
+local DEPOSIT_PROMPT_TEXT = "Deposit Evidence"
+local DEPOSIT_TIMEOUT = 30
+
+-- Player-near-evidence detection radius (adjustable via UI button)
+local detectPlayerRadius = 35
+local RADIUS_PRESETS = { 20, 35, 50, 75, 100 }
+local radiusPresetIndex = 2
+
+-- Feature toggles
+local autoFarmEnabled = true
+local guardEspEnabled = true
+local evidenceEspEnabled = false
+local evidenceHighlights = {}
+
+-- Config & Execution state
+local CONFIG_FOLDER = "DetectiveEvidenceConfig"
+local CONFIG_FILE = CONFIG_FOLDER .. "/config.json"
+local AUTOLOAD_ATTR_KEY = "DetectiveConfigAutoloadData"
+
+local configData = {
+	autoload = true,
+	autoFarmEnabled = true,
+	guardEspEnabled = true,
+	detectPlayerRadius = 35,
+	evidenceEspEnabled = false,
+	hasExecutedBefore = false,
+	hasGamepassAsked = false,
+	hasForeverDetectivePass = nil -- nil until answered, true = Have It, false = Don't Have It
+}
+
+local isFirstTimeExecuting = true
+local hasPromptedGamepassThisRun = false
+
+-- State tracking
+local currentShuffledWait = WAIT_CHOICES[math.random(1, #WAIT_CHOICES)]
+local totalCollectedCount = 0
+local collectedSinceThreeMilestone = 0
+local statusText = "Idle"
+
+-- UI references for live updates
+local statusLabelRef = nil
+local passButtonRef = nil
+local radiusButtonRef = nil
+local updateFarmSwitchVisual = nil
+local updateEvidenceSwitchVisual = nil
+local updateGuardSwitchVisual = nil
+local updateAutoloadSwitchVisual = nil
+
+local function setStatus(msg)
+	statusText = msg
+	if statusLabelRef and statusLabelRef.Parent then
+		statusLabelRef.Text = "Status: " .. msg
+	end
+end
+
+local function getUndergroundY(targetPos)
+	if targetPos then
+		return math.min(ORBIT_Y, targetPos.Y + UNDERGROUND_OFFSET_Y)
+	end
+	return ORBIT_Y
+end
+
+local function getInstancesFolder()
+	local detective = dataFolder:FindFirstChild("Detective")
+	local evidence = detective and detective:FindFirstChild("Evidence")
+	return evidence and evidence:FindFirstChild("Instances")
+end
+
+local function getBoatFolder()
+	local detective = dataFolder:FindFirstChild("Detective")
+	return detective and detective:FindFirstChild("Boat")
+end
+
+local function canUseFileApi()
+	return typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
+end
+
+local function saveConfig()
+	local encoded = HttpService:JSONEncode(configData)
+
+	if canUseFileApi() then
+		if typeof(makefolder) == "function" and typeof(isfolder) == "function" then
+			if not isfolder(CONFIG_FOLDER) then
+				pcall(makefolder, CONFIG_FOLDER)
+			end
+		end
+		pcall(writefile, CONFIG_FILE, encoded)
+	end
+
+	pcall(function()
+		player:SetAttribute(AUTOLOAD_ATTR_KEY, encoded)
+	end)
+end
+
+local function loadConfig()
+	local raw = nil
+
+	if canUseFileApi() then
+		local ok, exists = pcall(isfile, CONFIG_FILE)
+		if ok and exists then
+			local readOk, content = pcall(readfile, CONFIG_FILE)
+			if readOk and type(content) == "string" and #content > 0 then
+				raw = content
+			end
+		end
+	end
+
+	if not raw then
+		local attr = player:GetAttribute(AUTOLOAD_ATTR_KEY)
+		if type(attr) == "string" and #attr > 0 then
+			raw = attr
+		end
+	end
+
+	if raw then
+		local ok, decoded = pcall(function()
+			return HttpService:JSONDecode(raw)
+		end)
+		if ok and type(decoded) == "table" then
+			for k, v in pairs(decoded) do
+				configData[k] = v
+			end
+		end
+	end
+
+	isFirstTimeExecuting = not (configData.hasExecutedBefore == true)
+
+	if configData.autoload ~= false then
+		detectPlayerRadius = tonumber(configData.detectPlayerRadius) or 35
+		local matchedIndex = nil
+		for i, preset in ipairs(RADIUS_PRESETS) do
+			if preset == detectPlayerRadius then
+				matchedIndex = i
+				break
+			end
+		end
+		if matchedIndex then
+			radiusPresetIndex = matchedIndex
+		else
+			table.insert(RADIUS_PRESETS, detectPlayerRadius)
+			radiusPresetIndex = #RADIUS_PRESETS
+		end
+
+		evidenceEspEnabled = configData.evidenceEspEnabled == true
+		if configData.autoFarmEnabled ~= nil then
+			autoFarmEnabled = configData.autoFarmEnabled == true
+		end
+		if configData.guardEspEnabled ~= nil then
+			guardEspEnabled = configData.guardEspEnabled == true
+		end
+	end
+end
+
+-- In-game state check: Workspace contains Data, Island, and Map
+local function isInGameWorkspaceState()
+	return workspace:FindFirstChild("Data") ~= nil
+		and workspace:FindFirstChild("Island") ~= nil
+		and workspace:FindFirstChild("Map") ~= nil
+end
+
+-- Lobby state check: NOT in-game (Island + Map absent) and workspace.Data has the lobby folders
+local function isInLobbyState()
+	if isInGameWorkspaceState() then
+		return false
+	end
+
+	for _, folderName in ipairs(LOBBY_MARKERS) do
+		if dataFolder:FindFirstChild(folderName) then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function hasAllFourDetectiveTools()
+	local ownedNames = {}
+	local totalDetectiveTools = 0
+
+	local function scanContainer(container)
+		if not container then
+			return
+		end
+		for _, item in ipairs(container:GetChildren()) do
+			if item:IsA("Tool") then
+				local lowerName = string.lower(item.Name)
+				if string.find(lowerName, "detective", 1, true) then
+					if not ownedNames[item.Name] then
+						ownedNames[item.Name] = true
+						totalDetectiveTools += 1
+					end
+				end
+			end
+		end
+	end
+
+	scanContainer(player:FindFirstChildOfClass("Backpack"))
+	scanContainer(player.Character)
+	scanContainer(player:FindFirstChild("StarterGear"))
+
+	if #DETECTIVE_TOOL_NAMES > 0 then
+		for _, requiredName in ipairs(DETECTIVE_TOOL_NAMES) do
+			if not ownedNames[requiredName] then
+				return false
+			end
+		end
+		return true
+	end
+
+	return totalDetectiveTools >= REQUIRED_DETECTIVE_TOOLS_COUNT
+end
+
+local function triggerGamepassAction(hasPass)
+	if hasAllFourDetectiveTools() then
+		return
+	end
+
+	local remotes = ReplicatedStorage:WaitForChild("Remotes")
+	if hasPass then
+		local useRemote = remotes:WaitForChild("UseDetectiveGamepass")
+		useRemote:FireServer()
+	else
+		local purchaseRemote = remotes:WaitForChild("PurchaseDetective")
+		purchaseRemote:InvokeServer()
+	end
+end
+
+local function applySavedGamepassOnJoin()
+	if configData.autoload ~= false and configData.hasForeverDetectivePass ~= nil then
+		task.spawn(function()
+			pcall(function()
+				triggerGamepassAction(configData.hasForeverDetectivePass == true)
+			end)
+		end)
+	end
+end
+
+loadConfig()
+
+-- Mark that the script has now been executed once for future runs
+configData.hasExecutedBefore = true
+saveConfig()
+
+local function getRootPart()
+	local character = player.Character or player.CharacterAdded:Wait()
+	return character:WaitForChild("HumanoidRootPart")
+end
+
+-- Attempts to read current evidence count from UI ("8/8"), attributes, leaderstats, or Backpack
+local function getEvidenceCount()
+	local playerGui = player:FindFirstChildOfClass("PlayerGui")
+	if playerGui then
+		for _, obj in ipairs(playerGui:GetDescendants()) do
+			if obj:IsA("TextLabel") and obj.Visible then
+				local currentStr, maxStr = string.match(obj.Text, "(%d+)%s*/%s*(%d+)")
+				if currentStr and maxStr and tonumber(maxStr) == MAX_EVIDENCE then
+					return tonumber(currentStr)
+				end
+			end
+		end
+	end
+
+	for attrName, attrVal in pairs(player:GetAttributes()) do
+		if type(attrVal) == "number" and string.find(string.lower(attrName), "evidence") then
+			return attrVal
+		end
+	end
+
+	local leaderstats = player:FindFirstChild("leaderstats")
+	if leaderstats then
+		for _, stat in ipairs(leaderstats:GetChildren()) do
+			if stat:IsA("ValueBase") and string.find(string.lower(stat.Name), "evidence") then
+				return tonumber(stat.Value) or 0
+			end
+		end
+	end
+
+	local count = 0
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	if backpack then
+		for _, tool in ipairs(backpack:GetChildren()) do
+			if string.find(string.lower(tool.Name), "evidence") then
+				count += 1
+			end
+		end
+	end
+	if player.Character then
+		for _, tool in ipairs(player.Character:GetChildren()) do
+			if tool:IsA("Tool") and string.find(string.lower(tool.Name), "evidence") then
+				count += 1
+			end
+		end
+	end
+
+	return count
+end
+
+local function executeCharacterResetScript()
+	local Character = Players.LocalPlayer.Character
+
+	if Character then
+		local Humanoid = Character:FindFirstChildOfClass("Humanoid")
+		if Humanoid then
+			Humanoid.Health = 0
+		else
+			Character:BreakJoints()
+		end
+	end
+end
+
+local function pressKey(keyCode)
+	VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+	task.wait(0.06)
+	VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+end
+
+local function mouseClick()
+	local camera = workspace.CurrentCamera
+	local viewportSize = camera and camera.ViewportSize or Vector2.new(1280, 720)
+	local x = viewportSize.X * 0.5
+	local y = viewportSize.Y * 0.5
+
+	VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+	task.wait(0.06)
+	VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+end
+
+local function doKeyClickKeySequence()
+	pressKey(Enum.KeyCode.Two)
+	task.wait(0.15)
+	mouseClick()
+	task.wait(0.15)
+	pressKey(Enum.KeyCode.Two)
+end
+
+local function shuffleWaitTime()
+	currentShuffledWait = WAIT_CHOICES[math.random(1, #WAIT_CHOICES)]
+	return currentShuffledWait
+end
+
+local function getTargetPosition(item)
+	if not item or not item.Parent then
+		return nil
+	end
+	if item:IsA("BasePart") then
+		return item.Position
+	elseif item:IsA("Model") then
+		return item:GetPivot().Position
+	elseif item:IsA("Folder") then
+		for _, desc in ipairs(item:GetDescendants()) do
+			if desc:IsA("BasePart") then
+				return desc.Position
+			end
+		end
+	end
+	return nil
+end
+
+local function glideTo(hrp, targetPos, duration)
+	local safeDuration = math.max(0.05, tonumber(duration) or 1)
+	local goal = { CFrame = CFrame.new(targetPos) }
+	local tween = TweenService:Create(
+		hrp,
+		TweenInfo.new(safeDuration, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut),
+		goal
+	)
+	tween:Play()
+	tween.Completed:Wait()
+end
+
+-- Glides to targetPos when within TP_DISTANCE_THRESHOLD, or teleports if too far
+local function moveToPosition(hrp, targetPos, speed, minTime, maxTime, forceTp)
+	local dist = (targetPos - hrp.Position).Magnitude
+	if dist <= 1.5 then
+		hrp.CFrame = CFrame.new(targetPos)
+		return
+	end
+
+	if forceTp or dist > TP_DISTANCE_THRESHOLD then
+		hrp.CFrame = CFrame.new(targetPos)
+		return
+	end
+
+	local travelSpeed = math.max(10, speed or GLIDE_SPEED)
+	local duration = dist / travelSpeed
+	duration = math.clamp(duration, minTime or MIN_GLIDE_TIME, maxTime or MAX_GLIDE_TIME)
+	glideTo(hrp, targetPos, duration)
+end
+
+local function isPlayerNearPosition(pos, radius)
+	for _, otherPlayer in ipairs(Players:GetPlayers()) do
+		if otherPlayer ~= player and otherPlayer.Character then
+			local otherRoot = otherPlayer.Character:FindFirstChild("HumanoidRootPart")
+			if otherRoot and (otherRoot.Position - pos).Magnitude <= radius then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function getNearestOrFurthestEvidence(hrp, wantFurthest, excludeItem)
+	local instancesFolder = getInstancesFolder()
+	if not instancesFolder then
+		return nil, nil
+	end
+
+	local chosenItem = nil
+	local chosenPos = nil
+	local bestDist = wantFurthest and -math.huge or math.huge
+
+	for _, item in ipairs(instancesFolder:GetChildren()) do
+		if item ~= excludeItem and item.Parent then
+			local pos = getTargetPosition(item)
+			if pos then
+				local dist = (pos - hrp.Position).Magnitude
+				if wantFurthest then
+					if dist > bestDist then
+						bestDist = dist
+						chosenItem = item
+						chosenPos = pos
+					end
+				else
+					if dist < bestDist then
+						bestDist = dist
+						chosenItem = item
+						chosenPos = pos
+					end
+				end
+			end
+		end
+	end
+
+	return chosenItem, chosenPos
+end
+
+local function circleTarget(hrp, centerPos, duration)
+	local elapsed = 0
+	local angle = 0
+	local underY = getUndergroundY(centerPos)
+
+	while elapsed < duration do
+		if not autoFarmEnabled or getEvidenceCount() >= MAX_EVIDENCE or isInLobbyState() then
+			break
+		end
+
+		local dt = RunService.Heartbeat:Wait()
+		elapsed += dt
+		angle += ANGULAR_SPEED * dt
+
+		local x = centerPos.X + math.cos(angle) * ORBIT_RADIUS
+		local z = centerPos.Z + math.sin(angle) * ORBIT_RADIUS
+		local orbitPos = Vector3.new(x, underY, z)
+
+		hrp.CFrame = CFrame.lookAt(orbitPos, Vector3.new(centerPos.X, underY, centerPos.Z))
+	end
+end
+
+local function triggerPrompt(prompt)
+	if not prompt then
+		return
+	end
+
+	if typeof(fireproximityprompt) == "function" then
+		fireproximityprompt(prompt)
+	else
+		local holdTime = (prompt.HoldDuration or 0) + 0.15
+		local key = prompt.KeyboardKeyCode ~= Enum.KeyCode.Unknown and prompt.KeyboardKeyCode or Enum.KeyCode.E
+		VirtualInputManager:SendKeyEvent(true, key, false, game)
+		task.wait(holdTime)
+		VirtualInputManager:SendKeyEvent(false, key, false, game)
+	end
+end
+
+local function findCollectPrompt(item, hrp)
+	local targetLower = string.lower(COLLECT_PROMPT_TEXT)
+
+	if item then
+		for _, desc in ipairs(item:GetDescendants()) do
+			if desc:IsA("ProximityPrompt") and desc.Enabled then
+				local action = string.lower(desc.ActionText or "")
+				local objectText = string.lower(desc.ObjectText or "")
+				if action == targetLower or objectText == targetLower or string.find(action, targetLower) then
+					return desc
+				end
+			end
+		end
+	end
+
+	local closestPrompt = nil
+	local closestDist = 20
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Enabled then
+			local action = string.lower(desc.ActionText or "")
+			local objectText = string.lower(desc.ObjectText or "")
+			if action == targetLower or objectText == targetLower or string.find(action, targetLower) then
+				local parentPart = desc.Parent
+				if parentPart and parentPart:IsA("BasePart") then
+					local dist = (parentPart.Position - hrp.Position).Magnitude
+					if dist < closestDist then
+						closestDist = dist
+						closestPrompt = desc
+					end
+				end
+			end
+		end
+	end
+
+	return closestPrompt
+end
+
+local function collectEvidence(hrp, item, targetPos)
+	setStatus("Collecting evidence...")
+	local beforeCount = getEvidenceCount()
+
+	hrp.CFrame = CFrame.new(targetPos.X, COLLECT_Y, targetPos.Z)
+	task.wait(0.15)
+
+	hrp.CFrame = CFrame.new(targetPos)
+	task.wait(0.2)
+
+	local prompt = findCollectPrompt(item, hrp)
+	if prompt then
+		triggerPrompt(prompt)
+	else
+		for _, desc in ipairs(item:GetDescendants()) do
+			if desc:IsA("ProximityPrompt") and desc.Enabled then
+				triggerPrompt(desc)
+			end
+		end
+	end
+
+	task.wait(0.25)
+
+	local afterCount = getEvidenceCount()
+	local gained = afterCount > beforeCount and (afterCount - beforeCount) or 1
+	totalCollectedCount += gained
+	collectedSinceThreeMilestone += gained
+end
+
+local function handleThreeEvidenceMilestone(hrp, currentTargetPos)
+	collectedSinceThreeMilestone = 0
+	setStatus("3-evidence cycle: moving underground...")
+
+	local glideTarget = currentTargetPos
+	if not glideTarget then
+		local _, nearestPos = getNearestOrFurthestEvidence(hrp, false, nil)
+		glideTarget = nearestPos
+	end
+	if glideTarget then
+		moveToPosition(hrp, Vector3.new(glideTarget.X, getUndergroundY(glideTarget), glideTarget.Z), GLIDE_SPEED, MIN_GLIDE_TIME, MAX_GLIDE_TIME, false)
+	end
+
+	doKeyClickKeySequence()
+	local waitSec = shuffleWaitTime()
+	setStatus("3-evidence cycle: waiting " .. tostring(waitSec) .. "s...")
+	task.wait(waitSec)
+	doKeyClickKeySequence()
+
+	local _, nearestPos = getNearestOrFurthestEvidence(hrp, false, nil)
+	if nearestPos then
+		moveToPosition(hrp, Vector3.new(nearestPos.X, getUndergroundY(nearestPos), nearestPos.Z), GLIDE_SPEED, MIN_GLIDE_TIME, MAX_GLIDE_TIME, false)
+	end
+end
+
+local function findDepositPrompt(bowrider, hrp)
+	local targetLower = string.lower(DEPOSIT_PROMPT_TEXT)
+
+	if bowrider then
+		for _, desc in ipairs(bowrider:GetDescendants()) do
+			if desc:IsA("ProximityPrompt") and desc.Enabled then
+				local action = string.lower(desc.ActionText or "")
+				local objectText = string.lower(desc.ObjectText or "")
+				if string.find(action, targetLower) or string.find(objectText, targetLower) then
+					return desc
+				end
+			end
+		end
+	end
+
+	local closestPrompt = nil
+	local closestDist = 30
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Enabled then
+			local action = string.lower(desc.ActionText or "")
+			local objectText = string.lower(desc.ObjectText or "")
+			if string.find(action, targetLower) or string.find(objectText, targetLower) then
+				local parentPart = desc.Parent
+				if parentPart and parentPart:IsA("BasePart") then
+					local dist = (parentPart.Position - hrp.Position).Magnitude
+					if dist < closestDist then
+						closestDist = dist
+						closestPrompt = desc
+					end
+				else
+					return desc
+				end
+			end
+		end
+	end
+
+	return closestPrompt
+end
+
+-- Returns: "submitted" or "reset_and_retry"
+local function tpAndDepositEvidence(hrp)
+	setStatus("TP to Speedy Bowrider...")
+	local boatFolder = getBoatFolder()
+	local bowrider = boatFolder and boatFolder:FindFirstChild(BOWRIDER_NAME)
+	if not bowrider then
+		setStatus("Bowrider missing -> resetting...")
+		executeCharacterResetScript()
+		player.CharacterAdded:Wait()
+		task.wait(1)
+		return "reset_and_retry"
+	end
+
+	local mesh = bowrider:FindFirstChild(HIGHLIGHTED_MESH_NAME, true)
+	if mesh and mesh:IsA("BasePart") then
+		hrp.CFrame = mesh.CFrame + Vector3.new(0, 2, 0)
+	elseif mesh and mesh:IsA("Model") then
+		hrp.CFrame = mesh:GetPivot() + Vector3.new(0, 2, 0)
+	else
+		setStatus("Bowrider mesh missing -> resetting...")
+		executeCharacterResetScript()
+		player.CharacterAdded:Wait()
+		task.wait(1)
+		return "reset_and_retry"
+	end
+
+	task.wait(DEPOSIT_WAIT_TIME)
+	setStatus("Submitting evidence...")
+
+	local startTime = os.clock()
+	while (os.clock() - startTime) < DEPOSIT_TIMEOUT do
+		if getEvidenceCount() < MAX_EVIDENCE then
+			return "submitted"
+		end
+
+		local currentRoot = getRootPart()
+		if mesh and mesh:IsA("BasePart") then
+			currentRoot.CFrame = mesh.CFrame + Vector3.new(0, 2, 0)
+		elseif mesh and mesh:IsA("Model") then
+			currentRoot.CFrame = mesh:GetPivot() + Vector3.new(0, 2, 0)
+		end
+
+		local prompt = findDepositPrompt(bowrider, currentRoot)
+		if prompt then
+			triggerPrompt(prompt)
+		end
+
+		task.wait(0.6)
+
+		if getEvidenceCount() < MAX_EVIDENCE then
+			return "submitted"
+		end
+	end
+
+	setStatus("30s timeout -> resetting...")
+	executeCharacterResetScript()
+	player.CharacterAdded:Wait()
+	task.wait(1)
+	return "reset_and_retry"
+end
+
+local function handleSafeSpot()
+	local hrp = getRootPart()
+	setStatus("8/8 full -> gliding to safe spot...")
+	moveToPosition(hrp, SAFE_SPOT, SAFE_GLIDE_SPEED, SAFE_MIN_GLIDE_TIME, SAFE_MAX_GLIDE_TIME, false)
+	doKeyClickKeySequence()
+
+	local waitSec = shuffleWaitTime()
+	setStatus("Safe spot waiting " .. tostring(waitSec) .. "s...")
+	task.wait(waitSec)
+	doKeyClickKeySequence()
+
+	tpAndDepositEvidence(hrp)
+end
+
+-- Evidence ESP Helpers
+local function getHighlightAdornee(item)
+	if item:IsA("BasePart") or item:IsA("Model") then
+		return item
+	elseif item:IsA("Folder") then
+		local model = item:FindFirstChildWhichIsA("Model")
+		if model then
+			return model
+		end
+		return item:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return nil
+end
+
+local function clearAllEvidenceEsp()
+	for item, hl in pairs(evidenceHighlights) do
+		if hl then
+			hl:Destroy()
+		end
+		evidenceHighlights[item] = nil
+	end
+end
+
+local function updateEvidenceEsp()
+	local instancesFolder = getInstancesFolder()
+	if not evidenceEspEnabled or not instancesFolder then
+		clearAllEvidenceEsp()
+		return
+	end
+
+	local activeSet = {}
+	for _, item in ipairs(instancesFolder:GetChildren()) do
+		if item.Parent then
+			activeSet[item] = true
+			local adornee = getHighlightAdornee(item)
+			if adornee then
+				local hl = evidenceHighlights[item]
+				if not hl or hl.Adornee ~= adornee or not hl.Parent then
+					if hl then
+						hl:Destroy()
+					end
+					hl = Instance.new("Highlight")
+					hl.Name = "EvidenceESP"
+					hl.Adornee = adornee
+					hl.FillColor = Color3.fromRGB(0, 225, 255)
+					hl.OutlineColor = Color3.fromRGB(255, 230, 80)
+					hl.FillTransparency = 0.4
+					hl.OutlineTransparency = 0
+					hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+					hl.Parent = CoreGui
+					evidenceHighlights[item] = hl
+				end
+			end
+		end
+	end
+
+	for trackedItem, hl in pairs(evidenceHighlights) do
+		if not activeSet[trackedItem] or not trackedItem.Parent then
+			if hl then
+				hl:Destroy()
+			end
+			evidenceHighlights[trackedItem] = nil
+		end
+	end
+end
+
+-- Guard & FRONTMAN Red ESP
+local espHighlights = {}
+
+local function matchesGuardOrFrontmanName(nameStr)
+	if type(nameStr) ~= "string" then
+		return false
+	end
+	local lower = string.lower(nameStr)
+	return string.find(lower, "guard", 1, true) ~= nil or string.find(lower, "frontman", 1, true) ~= nil
+end
+
+local function isGuardOrFrontman(targetPlayer)
+	if targetPlayer == player then
+		return false
+	end
+
+	if targetPlayer.Team and matchesGuardOrFrontmanName(targetPlayer.Team.Name) then
+		return true
+	end
+
+	for attrName in pairs(targetPlayer:GetAttributes()) do
+		if matchesGuardOrFrontmanName(attrName) then
+			return true
+		end
+	end
+	for _, desc in ipairs(targetPlayer:GetDescendants()) do
+		if matchesGuardOrFrontmanName(desc.Name) then
+			return true
+		end
+	end
+
+	local char = targetPlayer.Character
+	if char then
+		for attrName in pairs(char:GetAttributes()) do
+			if matchesGuardOrFrontmanName(attrName) then
+				return true
+			end
+		end
+		for _, desc in ipairs(char:GetDescendants()) do
+			if matchesGuardOrFrontmanName(desc.Name) then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function clearEspForPlayer(targetPlayer)
+	local hl = espHighlights[targetPlayer]
+	if hl then
+		hl:Destroy()
+		espHighlights[targetPlayer] = nil
+	end
+end
+
+local function clearAllGuardEsp()
+	for targetPlayer in pairs(espHighlights) do
+		clearEspForPlayer(targetPlayer)
+	end
+end
+
+local function updateGuardFrontmanEsp()
+	if not guardEspEnabled then
+		clearAllGuardEsp()
+		return
+	end
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player then
+			local shouldHighlight = isGuardOrFrontman(plr)
+			local char = plr.Character
+
+			if shouldHighlight and char then
+				local hl = espHighlights[plr]
+				if not hl or hl.Adornee ~= char or not hl.Parent then
+					if hl then
+						hl:Destroy()
+					end
+					hl = Instance.new("Highlight")
+					hl.Name = "GuardFrontmanRedESP"
+					hl.Adornee = char
+					hl.FillColor = Color3.fromRGB(255, 0, 0)
+					hl.OutlineColor = Color3.fromRGB(255, 60, 60)
+					hl.FillTransparency = 0.45
+					hl.OutlineTransparency = 0
+					hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+					hl.Parent = CoreGui
+					espHighlights[plr] = hl
+				end
+			else
+				clearEspForPlayer(plr)
+			end
+		end
+	end
+
+	for trackedPlr in pairs(espHighlights) do
+		if trackedPlr.Parent ~= Players then
+			clearEspForPlayer(trackedPlr)
+		end
+	end
+end
+
+Players.PlayerRemoving:Connect(clearEspForPlayer)
+
+task.spawn(function()
+	while true do
+		pcall(updateGuardFrontmanEsp)
+		pcall(updateEvidenceEsp)
+		task.wait(0.75)
+	end
+end)
+
+-- Gamepass Prompt (only shown on first execution when Data, Island, and Map are in Workspace)
+local function promptForeverDetectiveGamepassIfNeeded(onAnswered)
+	if hasPromptedGamepassThisRun or not isFirstTimeExecuting or not isInGameWorkspaceState() then
+		if onAnswered then
+			onAnswered(configData.hasForeverDetectivePass)
+		end
+		return
+	end
+
+	hasPromptedGamepassThisRun = true
+
+	local parentGui = player:WaitForChild("PlayerGui")
+	local existing = parentGui:FindFirstChild("ForeverDetectivePassPrompt")
+	if existing then
+		existing:Destroy()
+	end
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "ForeverDetectivePassPrompt"
+	screenGui.ResetOnSpawn = false
+	screenGui.Parent = parentGui
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.new(0, 310, 0, 155)
+	frame.Position = UDim2.new(0.5, -155, 0.5, -77)
+	frame.BackgroundColor3 = Color3.fromRGB(22, 22, 26)
+	frame.Parent = screenGui
+
+	local fCorner = Instance.new("UICorner")
+	fCorner.CornerRadius = UDim.new(0, 12)
+	fCorner.Parent = frame
+
+	local fStroke = Instance.new("UIStroke")
+	fStroke.Color = Color3.fromRGB(65, 65, 75)
+	fStroke.Thickness = 1.5
+	fStroke.Parent = frame
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -24, 0, 68)
+	title.Position = UDim2.new(0, 12, 0, 10)
+	title.BackgroundTransparency = 1
+	title.TextColor3 = Color3.fromRGB(240, 240, 245)
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 14
+	title.TextWrapped = true
+	title.Text = "💰money💰 — Do you have the Forever Detective Gamepass?"
+	title.Parent = frame
+
+	local haveBtn = Instance.new("TextButton")
+	haveBtn.Size = UDim2.new(0, 134, 0, 40)
+	haveBtn.Position = UDim2.new(0, 14, 1, -54)
+	haveBtn.BackgroundColor3 = Color3.fromRGB(34, 139, 87)
+	haveBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	haveBtn.Font = Enum.Font.GothamBold
+	haveBtn.TextSize = 13
+	haveBtn.Text = "I Have It"
+	haveBtn.Parent = frame
+
+	local hCorner = Instance.new("UICorner")
+	hCorner.CornerRadius = UDim.new(0, 8)
+	hCorner.Parent = haveBtn
+
+	local dontHaveBtn = Instance.new("TextButton")
+	dontHaveBtn.Size = UDim2.new(0, 134, 0, 40)
+	dontHaveBtn.Position = UDim2.new(1, -148, 1, -54)
+	dontHaveBtn.BackgroundColor3 = Color3.fromRGB(140, 48, 48)
+	dontHaveBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	dontHaveBtn.Font = Enum.Font.GothamBold
+	dontHaveBtn.TextSize = 13
+	dontHaveBtn.Text = "Don't Have It"
+	dontHaveBtn.Parent = frame
+
+	local dCorner = Instance.new("UICorner")
+	dCorner.CornerRadius = UDim.new(0, 8)
+	dCorner.Parent = dontHaveBtn
+
+	local function choose(hasPass)
+		configData.hasGamepassAsked = true
+		configData.hasForeverDetectivePass = hasPass
+		saveConfig()
+		screenGui:Destroy()
+
+		task.spawn(function()
+			pcall(function()
+				triggerGamepassAction(hasPass)
+			end)
+		end)
+
+		if onAnswered then
+			onAnswered(hasPass)
+		end
+	end
+
+	haveBtn.MouseButton1Click:Connect(function()
+		choose(true)
+	end)
+
+	dontHaveBtn.MouseButton1Click:Connect(function()
+		choose(false)
+	end)
+end
+
+local function getPassButtonText()
+	if configData.hasForeverDetectivePass == true then
+		return "Detective Pass: HAVE IT"
+	elseif configData.hasForeverDetectivePass == false then
+		return "Detective Pass: DON'T HAVE"
+	end
+	return "Detective Pass: UNSET"
+end
+
+-- Main "💰money💰" Hub GUI
+local function createMoneyGui()
+	local parentGui = player:WaitForChild("PlayerGui")
+	local existing = parentGui:FindFirstChild("MoneyHubGui")
+	if existing then
+		existing:Destroy()
+	end
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "MoneyHubGui"
+	screenGui.ResetOnSpawn = false
+	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	screenGui.Parent = parentGui
+
+	local reopenBtn = Instance.new("TextButton")
+	reopenBtn.Name = "ReopenMoneyGui"
+	reopenBtn.Size = UDim2.new(0, 120, 0, 34)
+	reopenBtn.Position = UDim2.new(0, 16, 0.5, -17)
+	reopenBtn.BackgroundColor3 = Color3.fromRGB(22, 22, 26)
+	reopenBtn.TextColor3 = Color3.fromRGB(245, 245, 250)
+	reopenBtn.Font = Enum.Font.GothamBold
+	reopenBtn.TextSize = 13
+	reopenBtn.Text = "💰money💰"
+	reopenBtn.Visible = false
+	reopenBtn.Parent = screenGui
+
+	local reopenCorner = Instance.new("UICorner")
+	reopenCorner.CornerRadius = UDim.new(0, 10)
+	reopenCorner.Parent = reopenBtn
+
+	local reopenStroke = Instance.new("UIStroke")
+	reopenStroke.Color = Color3.fromRGB(70, 70, 82)
+	reopenStroke.Thickness = 1.5
+	reopenStroke.Parent = reopenBtn
+
+	local mainFrame = Instance.new("Frame")
+	mainFrame.Name = "MainWindow"
+	mainFrame.Size = UDim2.new(0, 380, 0, 340)
+	mainFrame.Position = UDim2.new(0.5, -190, 0.5, -170)
+	mainFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+	mainFrame.BackgroundTransparency = 0.06
+	mainFrame.BorderSizePixel = 0
+	mainFrame.Parent = screenGui
+
+	local mainCorner = Instance.new("UICorner")
+	mainCorner.CornerRadius = UDim.new(0, 14)
+	mainCorner.Parent = mainFrame
+
+	local mainStroke = Instance.new("UIStroke")
+	mainStroke.Color = Color3.fromRGB(62, 62, 72)
+	mainStroke.Thickness = 1.5
+	mainStroke.Parent = mainFrame
+
+	local topBar = Instance.new("Frame")
+	topBar.Name = "TopBar"
+	topBar.Size = UDim2.new(1, 0, 0, 42)
+	topBar.BackgroundColor3 = Color3.fromRGB(27, 27, 32)
+	topBar.BorderSizePixel = 0
+	topBar.Parent = mainFrame
+
+	local topCorner = Instance.new("UICorner")
+	topCorner.CornerRadius = UDim.new(0, 14)
+	topCorner.Parent = topBar
+
+	local titleLabel = Instance.new("TextLabel")
+	titleLabel.Size = UDim2.new(1, -90, 1, 0)
+	titleLabel.Position = UDim2.new(0, 14, 0, 0)
+	titleLabel.BackgroundTransparency = 1
+	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+	titleLabel.TextColor3 = Color3.fromRGB(245, 245, 250)
+	titleLabel.Font = Enum.Font.GothamBold
+	titleLabel.TextSize = 15
+	titleLabel.Text = "💰money💰"
+	titleLabel.Parent = topBar
+
+	local minimizeBtn = Instance.new("TextButton")
+	minimizeBtn.Name = "MinimizeBtn"
+	minimizeBtn.Size = UDim2.new(0, 28, 0, 28)
+	minimizeBtn.Position = UDim2.new(1, -68, 0.5, -14)
+	minimizeBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+	minimizeBtn.TextColor3 = Color3.fromRGB(235, 235, 240)
+	minimizeBtn.Font = Enum.Font.GothamBold
+	minimizeBtn.TextSize = 14
+	minimizeBtn.Text = "-"
+	minimizeBtn.Parent = topBar
+
+	local minCorner = Instance.new("UICorner")
+	minCorner.CornerRadius = UDim.new(0, 7)
+	minCorner.Parent = minimizeBtn
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Name = "CloseBtn"
+	closeBtn.Size = UDim2.new(0, 28, 0, 28)
+	closeBtn.Position = UDim2.new(1, -35, 0.5, -14)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(130, 42, 42)
+	closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 13
+	closeBtn.Text = "X"
+	closeBtn.Parent = topBar
+
+	local closeCorner = Instance.new("UICorner")
+	closeCorner.CornerRadius = UDim.new(0, 7)
+	closeCorner.Parent = closeBtn
+
+	do
+		local dragging = false
+		local dragStart = nil
+		local startPos = nil
+
+		topBar.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				dragStart = input.Position
+				startPos = mainFrame.Position
+			end
+		end)
+
+		UserInputService.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				local delta = input.Position - dragStart
+				mainFrame.Position = UDim2.new(
+					startPos.X.Scale,
+					startPos.X.Offset + delta.X,
+					startPos.Y.Scale,
+					startPos.Y.Offset + delta.Y
+				)
+			end
+		end)
+
+		UserInputService.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = false
+			end
+		end)
+	end
+
+	local contentScrollingFrame = Instance.new("ScrollingFrame")
+	contentScrollingFrame.Name = "Content"
+	contentScrollingFrame.Size = UDim2.new(1, -20, 1, -52)
+	contentScrollingFrame.Position = UDim2.new(0, 10, 0, 48)
+	contentScrollingFrame.BackgroundTransparency = 1
+	contentScrollingFrame.ScrollBarThickness = 4
+	contentScrollingFrame.CanvasSize = UDim2.new(0, 0, 0, 430)
+	contentScrollingFrame.Parent = mainFrame
+
+	local listLayout = Instance.new("UIListLayout")
+	listLayout.Padding = UDim.new(0, 8)
+	listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	listLayout.Parent = contentScrollingFrame
+
+	local statusCard = Instance.new("Frame")
+	statusCard.Name = "StatusCard"
+	statusCard.Size = UDim2.new(1, -4, 0, 34)
+	statusCard.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+	statusCard.LayoutOrder = 1
+	statusCard.Parent = contentScrollingFrame
+
+	local sCorner = Instance.new("UICorner")
+	sCorner.CornerRadius = UDim.new(0, 9)
+	sCorner.Parent = statusCard
+
+	local statusLabel = Instance.new("TextLabel")
+	statusLabel.Size = UDim2.new(1, -16, 1, 0)
+	statusLabel.Position = UDim2.new(0, 8, 0, 0)
+	statusLabel.BackgroundTransparency = 1
+	statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+	statusLabel.TextColor3 = Color3.fromRGB(165, 225, 190)
+	statusLabel.Font = Enum.Font.GothamMedium
+	statusLabel.TextSize = 12
+	statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	statusLabel.Text = "Status: " .. statusText
+	statusLabel.Parent = statusCard
+	statusLabelRef = statusLabel
+
+	local function createToggleRow(order, labelText, initialState, onToggle)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, -4, 0, 40)
+		row.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+		row.LayoutOrder = order
+		row.Parent = contentScrollingFrame
+
+		local rCorner = Instance.new("UICorner")
+		rCorner.CornerRadius = UDim.new(0, 9)
+		rCorner.Parent = row
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -74, 1, 0)
+		lbl.Position = UDim2.new(0, 12, 0, 0)
+		lbl.BackgroundTransparency = 1
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.TextColor3 = Color3.fromRGB(240, 240, 245)
+		lbl.Font = Enum.Font.GothamMedium
+		lbl.TextSize = 13
+		lbl.Text = labelText
+		lbl.Parent = row
+
+		local pill = Instance.new("TextButton")
+		pill.Size = UDim2.new(0, 48, 0, 24)
+		pill.Position = UDim2.new(1, -60, 0.5, -12)
+		pill.Text = ""
+		pill.AutoButtonColor = false
+		pill.Parent = row
+
+		local pillCorner = Instance.new("UICorner")
+		pillCorner.CornerRadius = UDim.new(1, 0)
+		pillCorner.Parent = pill
+
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.new(0, 18, 0, 18)
+		knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+		knob.Parent = pill
+
+		local knobCorner = Instance.new("UICorner")
+		knobCorner.CornerRadius = UDim.new(1, 0)
+		knobCorner.Parent = knob
+
+		local state = initialState == true
+		local function applyVisual(s)
+			state = s
+			if state then
+				pill.BackgroundColor3 = Color3.fromRGB(46, 175, 105)
+				knob.Position = UDim2.new(1, -21, 0.5, -9)
+			else
+				pill.BackgroundColor3 = Color3.fromRGB(68, 68, 78)
+				knob.Position = UDim2.new(0, 3, 0.5, -9)
+			end
+		end
+
+		applyVisual(state)
+
+		pill.MouseButton1Click:Connect(function()
+			state = not state
+			applyVisual(state)
+			onToggle(state)
+		end)
+
+		return applyVisual
+	end
+
+	updateFarmSwitchVisual = createToggleRow(2, "Auto Evidence Farm", autoFarmEnabled, function(enabled)
+		autoFarmEnabled = enabled
+		configData.autoFarmEnabled = enabled
+		if not enabled then
+			setStatus("Paused")
+		end
+	end)
+
+	updateEvidenceSwitchVisual = createToggleRow(3, "Evidence ESP", evidenceEspEnabled, function(enabled)
+		evidenceEspEnabled = enabled
+		configData.evidenceEspEnabled = enabled
+		if enabled then
+			pcall(updateEvidenceEsp)
+		else
+			clearAllEvidenceEsp()
+		end
+	end)
+
+	updateGuardSwitchVisual = createToggleRow(4, "Guard & FRONTMAN ESP", guardEspEnabled, function(enabled)
+		guardEspEnabled = enabled
+		configData.guardEspEnabled = enabled
+		if enabled then
+			pcall(updateGuardFrontmanEsp)
+		else
+			clearAllGuardEsp()
+		end
+	end)
+
+	updateAutoloadSwitchVisual = createToggleRow(5, "Autoload Config", configData.autoload ~= false, function(enabled)
+		configData.autoload = enabled
+		saveConfig()
+	end)
+
+	local radiusRow = Instance.new("Frame")
+	radiusRow.Size = UDim2.new(1, -4, 0, 40)
+	radiusRow.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+	radiusRow.LayoutOrder = 6
+	radiusRow.Parent = contentScrollingFrame
+
+	local radCorner = Instance.new("UICorner")
+	radCorner.CornerRadius = UDim.new(0, 9)
+	radCorner.Parent = radiusRow
+
+	local radiusButton = Instance.new("TextButton")
+	radiusButton.Size = UDim2.new(1, -16, 1, -8)
+	radiusButton.Position = UDim2.new(0, 8, 0, 4)
+	radiusButton.BackgroundColor3 = Color3.fromRGB(40, 42, 52)
+	radiusButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+	radiusButton.Font = Enum.Font.GothamBold
+	radiusButton.TextSize = 12
+	radiusButton.Text = "Near Player Radius: " .. tostring(detectPlayerRadius) .. " studs (Tap to change)"
+	radiusButton.Parent = radiusRow
+	radiusButtonRef = radiusButton
+
+	local rbCorner = Instance.new("UICorner")
+	rbCorner.CornerRadius = UDim.new(0, 7)
+	rbCorner.Parent = radiusButton
+
+	radiusButton.MouseButton1Click:Connect(function()
+		radiusPresetIndex = (radiusPresetIndex % #RADIUS_PRESETS) + 1
+		detectPlayerRadius = RADIUS_PRESETS[radiusPresetIndex]
+		configData.detectPlayerRadius = detectPlayerRadius
+		radiusButton.Text = "Near Player Radius: " .. tostring(detectPlayerRadius) .. " studs (Tap to change)"
+	end)
+
+	local passRow = Instance.new("Frame")
+	passRow.Size = UDim2.new(1, -4, 0, 40)
+	passRow.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+	passRow.LayoutOrder = 7
+	passRow.Parent = contentScrollingFrame
+
+	local passRowCorner = Instance.new("UICorner")
+	passRowCorner.CornerRadius = UDim.new(0, 9)
+	passRow.Parent = passRow
+
+	local passButton = Instance.new("TextButton")
+	passButton.Size = UDim2.new(1, -16, 1, -8)
+	passButton.Position = UDim2.new(0, 8, 0, 4)
+	passButton.BackgroundColor3 = Color3.fromRGB(42, 46, 62)
+	passButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+	passButton.Font = Enum.Font.GothamBold
+	passButton.TextSize = 12
+	passButton.Text = getPassButtonText()
+	passButton.Parent = passRow
+	passButtonRef = passButton
+
+	local pbCorner = Instance.new("UICorner")
+	pbCorner.CornerRadius = UDim.new(0, 7)
+	pbCorner.Parent = passButton
+
+	passButton.MouseButton1Click:Connect(function()
+		local nextState = not (configData.hasForeverDetectivePass == true)
+		configData.hasGamepassAsked = true
+		configData.hasForeverDetectivePass = nextState
+		passButton.Text = getPassButtonText()
+		saveConfig()
+
+		task.spawn(function()
+			pcall(function()
+				triggerGamepassAction(nextState)
+			end)
+		end)
+	end)
+
+	local saveRow = Instance.new("Frame")
+	saveRow.Size = UDim2.new(1, -4, 0, 40)
+	saveRow.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+	saveRow.LayoutOrder = 8
+	saveRow.Parent = contentScrollingFrame
+
+	local saveRowCorner = Instance.new("UICorner")
+	saveRowCorner.CornerRadius = UDim.new(0, 9)
+	saveRow.Parent = saveRow
+
+	local saveButton = Instance.new("TextButton")
+	saveButton.Size = UDim2.new(1, -16, 1, -8)
+	saveButton.Position = UDim2.new(0, 8, 0, 4)
+	saveButton.BackgroundColor3 = Color3.fromRGB(36, 108, 72)
+	saveButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+	saveButton.Font = Enum.Font.GothamBold
+	saveButton.TextSize = 12
+	saveButton.Text = "Save Config"
+	saveButton.Parent = saveRow
+
+	local sbCorner = Instance.new("UICorner")
+	sbCorner.CornerRadius = UDim.new(0, 7)
+	sbCorner.Parent = saveButton
+
+	saveButton.MouseButton1Click:Connect(function()
+		configData.autoFarmEnabled = autoFarmEnabled
+		configData.detectPlayerRadius = detectPlayerRadius
+		configData.evidenceEspEnabled = evidenceEspEnabled
+		configData.guardEspEnabled = guardEspEnabled
+		saveConfig()
+		saveButton.Text = "Saved Config!"
+		task.wait(1)
+		saveButton.Text = "Save Config"
+	end)
+
+	local isMinimized = false
+	minimizeBtn.MouseButton1Click:Connect(function()
+		isMinimized = not isMinimized
+		contentScrollingFrame.Visible = not isMinimized
+		mainFrame.Size = isMinimized and UDim2.new(0, 380, 0, 42) or UDim2.new(0, 380, 0, 340)
+		minimizeBtn.Text = isMinimized and "+" or "-"
+	end)
+
+	closeBtn.MouseButton1Click:Connect(function()
+		mainFrame.Visible = false
+		reopenBtn.Visible = true
+	end)
+
+	reopenBtn.MouseButton1Click:Connect(function()
+		mainFrame.Visible = true
+		reopenBtn.Visible = false
+	end)
+end
+
+createMoneyGui()
+applySavedGamepassOnJoin()
+
+-- Main Evidence Loop
+local function runLoop()
+	while true do
+		local hrp = getRootPart()
+
+		if not autoFarmEnabled then
+			setStatus("Paused")
+			task.wait(0.4)
+		elseif isInLobbyState() then
+			setStatus("In Lobby -> waiting at (315, 18, -627)")
+			if (hrp.Position - LOBBY_WAIT_SPOT).Magnitude > 3 then
+				hrp.CFrame = CFrame.new(LOBBY_WAIT_SPOT)
+			end
+			task.wait(1)
+		elseif isInGameWorkspaceState() then
+			promptForeverDetectiveGamepassIfNeeded(function()
+				if passButtonRef then
+					passButtonRef.Text = getPassButtonText()
+				end
+			end)
+
+			if getEvidenceCount() >= MAX_EVIDENCE then
+				handleSafeSpot()
+			else
+				setStatus("Finding closest evidence...")
+				local item, targetPos = getNearestOrFurthestEvidence(hrp, false, nil)
+				if item and targetPos then
+					if isPlayerNearPosition(targetPos, detectPlayerRadius) then
+						local furthestItem, furthestPos = getNearestOrFurthestEvidence(hrp, true, item)
+						if furthestItem and furthestPos then
+							local furthestApproach = Vector3.new(furthestPos.X + ORBIT_RADIUS, getUndergroundY(furthestPos), furthestPos.Z)
+							setStatus("Player nearby -> moving underground to furthest evidence...")
+							moveToPosition(hrp, furthestApproach, GLIDE_SPEED, MIN_GLIDE_TIME, MAX_GLIDE_TIME, false)
+							item = furthestItem
+							targetPos = furthestPos
+						end
+					end
+
+					local underY = getUndergroundY(targetPos)
+					local approachPos = Vector3.new(targetPos.X + ORBIT_RADIUS, underY, targetPos.Z)
+					if (approachPos - hrp.Position).Magnitude > TP_DISTANCE_THRESHOLD then
+						setStatus("Evidence far -> TP underground to evidence...")
+					else
+						setStatus("Gliding underground to closest evidence...")
+					end
+					moveToPosition(hrp, approachPos, GLIDE_SPEED, MIN_GLIDE_TIME, MAX_GLIDE_TIME, false)
+
+					setStatus("Circling underground beneath evidence (11s)...")
+					circleTarget(hrp, targetPos, CIRCLE_DURATION)
+
+					if autoFarmEnabled and getEvidenceCount() < MAX_EVIDENCE and item.Parent and not isInLobbyState() then
+						targetPos = getTargetPosition(item) or targetPos
+						collectEvidence(hrp, item, targetPos)
+
+						if collectedSinceThreeMilestone >= THREE_EVIDENCE_STEP then
+							handleThreeEvidenceMilestone(hrp, targetPos)
+						end
+					end
+				else
+					setStatus("Waiting for evidence instances...")
+				end
+			end
+		else
+			setStatus("Waiting for game workspace...")
+		end
+
+		task.wait(0.35)
+	end
+end
+
+runLoop()
